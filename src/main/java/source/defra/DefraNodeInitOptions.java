@@ -15,16 +15,25 @@ package source.defra;
  *
  * <p>The fields mirror DefraDB's node, store, database, P2P, HTTP, document
  * ACP, and node ACP options. Duration fields use milliseconds.</p>
+ *
+ * <p>P2P runs over pinc, DefraDB's only transport: a node binds one UDP
+ * address, and peers are named {@code <peer id>@<udp address>}, the form
+ * {@link DefraNode#getP2PInfo()} lists.</p>
  */
 public class DefraNodeInitOptions {
 
     /** Filesystem path for the database store. */
     public String dbPath;
-    /** Comma-separated P2P listen addresses. */
+    /**
+     * The UDP address the pinc endpoint binds, one {@code ip:port} such as
+     * {@code "127.0.0.1:0"}. Empty binds loopback on a port the OS picks, so
+     * only this host can connect; {@code "0.0.0.0:<port>"} listens on every
+     * interface.
+     */
     public String listeningAddresses;
-    /** Comma-separated transaction retry intervals. */
+    /** Comma-separated whole seconds between replicator retries, the last one repeating; empty for the default. */
     public String replicatorRetryIntervals;
-    /** Comma-separated bootstrap peer addresses. */
+    /** Comma-separated pinc addresses ({@code <peer id>@<udp address>}) of peers to connect to once started. */
     public String peers;
     /** Identity used by the node, or {@code null} if unspecified. */
     public DefraIdentity identity;
@@ -43,11 +52,11 @@ public class DefraNodeInitOptions {
     public boolean enableNodeACP;
     /** Maximum number of retries per transaction; zero uses the DefraDB default. */
     public int maxTransactionRetries;
-    /** Store implementation name, such as {@code badger} or {@code memory}. */
+    /** Store implementation: {@code regolith} (the default) or {@code memory}; {@code badger}, the Go name, means {@code regolith}. */
     public String storeType;
-    /** Maximum Badger value-log file size in bytes. */
+    /** The store's compaction output target in bytes (the Go Badger value log file size); 0 for the default. */
     public long badgerFileSize;
-    /** Badger encryption key, or {@code null} if encryption is disabled. */
+    /** 32-byte key encrypting the store at rest, or {@code null} if encryption is disabled. */
     public byte[] badgerEncryptionKey;
     /**
      * Has no effect: blocks are signed by default.
@@ -56,74 +65,70 @@ public class DefraNodeInitOptions {
      */
     @Deprecated
     public boolean enableSigning;
-    /** Key used for searchable encryption, or {@code null} if disabled. */
+    /** 32-byte key used for searchable encryption, or {@code null} if disabled. */
     public byte[] searchableEncryptionKey;
-    /** Timeout in milliseconds for synchronizing block links over P2P. */
+    /** Milliseconds a P2P block sync may take before it is abandoned; 0 for the default (30 s). */
     public long p2pBlockSyncTimeoutMs;
-    /** Number of lens runtime instances in the pool. */
+    /** Lens runtime pool size. Not supported yet: must be 0. */
     public int lensPoolSize;
     /** Blockstore chunk size; zero uses the DefraDB default. */
     public int chunkSize;
-    /** Whether the P2P PubSub system is enabled. */
+    /** Has no effect: a pinc node always runs topics, through {@link #pincHubs}. Kept from the Go GossipSub switch. */
     public boolean enablePubSub;
-    /** Whether the P2P relay system is enabled. */
+    /**
+     * Has no effect: a pinc node reaches a peer behind a NAT only through a
+     * hub started with {@code defradb hub --relay}. Kept from the Go relay
+     * client switch, and reported back as set.
+     */
     public boolean enableRelay;
-    /** Whether connection backoff is cleared before retrying. */
+    /** Clear dial backoff before retrying a replicator. Not supported yet: must be false. */
     public boolean enableClearBackoffOnRetry;
-    /** Private key for the P2P node, or {@code null} to generate one. */
+    /**
+     * The Ed25519 private key (its 32-byte seed, or seed and public key) the
+     * node's peer identity uses for this start, or {@code null} for the
+     * node's stored key. It is never recorded in the store.
+     */
     public byte[] p2pPrivateKey;
-    /** Address on which the HTTP API listens. */
+    /** HTTP API address. Not supported: must be empty. */
     public String httpAddress;
-    /** Comma-separated origins allowed by HTTP CORS handling. */
+    /** Comma-separated CORS origins. Not supported. */
     public String httpAllowedOrigins;
-    /** Path to the HTTP TLS certificate. */
+    /** HTTP TLS certificate path. Not supported. */
     public String tlsCertPath;
-    /** Path to the HTTP TLS private key. */
+    /** HTTP TLS private key path. Not supported. */
     public String tlsKeyPath;
-    /** HTTP connection read timeout in milliseconds. */
+    /** HTTP read timeout in milliseconds. Not supported. */
     public long httpReadTimeoutMs;
-    /** HTTP connection write timeout in milliseconds. */
+    /** HTTP write timeout in milliseconds. Not supported. */
     public long httpWriteTimeoutMs;
-    /** HTTP connection idle timeout in milliseconds. */
+    /** HTTP idle timeout in milliseconds. Not supported. */
     public long httpIdleTimeoutMs;
-    /** Document ACP implementation: {@code none}, {@code local}, or {@code remote}. */
+    /** Document ACP: {@code local} (the default). */
     public String documentACPType;
-    /** Filesystem path for the document ACP system. */
+    /** Not supported: document ACP lives in the node's store. Must be empty. */
     public String documentACPPath;
-    /** Log identifier used by remote document ACP. */
+    /** Unsupported remote ACP option: must be empty. */
     public String remoteDACLogID;
-    /** gRPC address used by remote document ACP. */
+    /** Unsupported remote ACP option: must be empty. */
     public String remoteDACGRPCAddress;
-    /** Comet RPC address used by remote document ACP. */
+    /** Unsupported remote ACP option: must be empty. */
     public String remoteDACCometRPCAddress;
-    /** Filesystem path for the node ACP system. */
+    /** Not supported: node ACP lives in the node's store. Must be empty. */
     public String nodeACPPath;
     /** Run without signing blocks. Signing is on by default, with the node identity or a generated key. */
     public boolean disableSigning;
-    /** Vera chain ID, for example "vera-test". */
+    /** Unsupported remote ACP option: must be empty. */
     public String veraChainID;
-    /** Raw 32-byte secp256k1 private key that signs this node's Vera transactions; null for none. */
+    /** Unsupported remote ACP option: must be null. */
     public byte[] veraSignerKey;
-    /** P2P transport: "libp2p" (the default) or "iroh". */
-    public String p2pTransport;
-    /** Iroh relay URL; empty for none. */
-    public String irohRelayURL;
-    /** Iroh relay mode: "default", "disabled" or "custom"; empty for the default. */
-    public String irohRelayMode;
-    /** Relay URLs for the "custom" iroh relay mode, as a JSON array of strings. */
-    public String irohRelayURLsJSON;
-    /** Address the iroh endpoint binds to, for example "127.0.0.1"; empty for any. */
-    public String irohBindAddress;
-    /** UDP port the iroh endpoint binds to; 0 lets the system pick. */
-    public int irohBindPort;
-    /** Run iroh without peer discovery. */
-    public boolean irohDisableDiscovery;
-    /** DNS origin domain for iroh discovery; empty for the default. */
-    public String irohDiscoveryOriginDomain;
-    /** Pkarr relay URL iroh discovery publishes to; empty for the default. */
-    public String irohPkarrRelayURL;
-    /** An iroh key file from before the node shared one peer key across transports, imported when the store has none. */
-    public String irohKeyPath;
+    /**
+     * Comma-separated pinc hubs topics run through, each
+     * {@code <peer id>@<udp address>}, at most four. Topic broadcasts and the
+     * KMS key exchange reach peers only through a hub.
+     */
+    public String pincHubs;
+    /** Comma-separated peer IDs (64 lowercase hex characters each) allowed to open an inbound connection; empty admits every peer. */
+    public String pincAllowedPeers;
     /** Most DAG fetches in flight at once; 0 for the default. */
     public long maxConcurrentDAGFetches;
     /** Most pushes to peers in flight at once; 0 for the default. */
@@ -136,14 +141,14 @@ public class DefraNodeInitOptions {
     public double rateLimitRate;
     /** Decides which replicated documents the node keeps; null keeps them all. */
     public DefraReplicationFilter replicationFilter;
-    /** Memory the libp2p resource manager allows, in MiB; 0 for the default. */
-    public long p2pResourceMemoryMiB;
-    /** File descriptors the libp2p resource manager allows, used only with {@link #p2pResourceMemoryMiB}; 0 for the default. */
-    public long p2pResourceFileDescriptors;
-    /** Most streams one peer may hold open; 0 for the default. */
-    public long p2pMaxStreamsPerPeer;
-    /** Run libp2p dial-only: it connects out but accepts no connections. Refused together with {@link #listeningAddresses}. */
-    public boolean disableP2PListen;
+    /**
+     * Keeps the node's peer key in a keystore the application owns instead of
+     * in the store, or {@code null} for the store. A store started with a
+     * keyring is refused without one, and a store that already holds a
+     * plaintext peer key is refused with one. {@link #p2pPrivateKey}, when
+     * set, wins and leaves the keyring alone.
+     */
+    public DefraPeerKeyring peerKeyring;
 
     /** Creates options initialized to the native client's default values. */
     public DefraNodeInitOptions() {
@@ -183,14 +188,8 @@ public class DefraNodeInitOptions {
         this.remoteDACCometRPCAddress = "";
         this.nodeACPPath = "";
         this.veraChainID = "";
-        this.p2pTransport = "";
-        this.irohRelayURL = "";
-        this.irohRelayMode = "";
-        this.irohRelayURLsJSON = "";
-        this.irohBindAddress = "";
-        this.irohDiscoveryOriginDomain = "";
-        this.irohPkarrRelayURL = "";
-        this.irohKeyPath = "";
+        this.pincHubs = "";
+        this.pincAllowedPeers = "";
     }
     
 }

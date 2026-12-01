@@ -20,11 +20,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongConsumer;
 
 /**
- * What DefraDB calls back into: pending asynchronous queries, remote signers
- * and replication filters, each under a numeric handle the native layer
- * passes back. DefraDB calls these methods on its own threads, which must
- * not wait on application code, so anything slow (completing a future,
- * signing) moves to this class's threads first.
+ * What DefraDB calls back into: pending asynchronous queries, remote signers,
+ * replication filters and peer keyrings, each under a numeric handle the
+ * native layer passes back. DefraDB calls these methods on its own threads,
+ * which must not wait on application code, so anything slow (completing a
+ * future, signing) moves to this class's threads first. Replication filters
+ * and peer keyrings answer synchronously, so they run on DefraDB's thread.
  */
 final class NativeCallbacks {
 
@@ -41,6 +42,7 @@ final class NativeCallbacks {
     // defines equality, and an equal but distinct instance is another.
     private static final Map<DefraRemoteSigner, Long> SIGNER_HANDLES = new IdentityHashMap<>();
     private static final ConcurrentHashMap<Long, DefraReplicationFilter> FILTERS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, DefraPeerKeyring> KEYRINGS = new ConcurrentHashMap<>();
     // Unbounded on purpose: a signer may block (on a user prompt, a remote
     // keystore), and a bounded pool would queue every other signature and
     // query result behind it.
@@ -122,6 +124,17 @@ final class NativeCallbacks {
         FILTERS.remove(handle);
     }
 
+    /** A handle for `keyring`, kept until {@link #releaseKeyring} after its node closes. */
+    static long keyring(DefraPeerKeyring keyring) {
+        long handle = NEXT.getAndIncrement();
+        KEYRINGS.put(handle, keyring);
+        return handle;
+    }
+
+    static void releaseKeyring(long handle) {
+        KEYRINGS.remove(handle);
+    }
+
     // Called from native code.
 
     static void deliverQuery(long handle, int status, String error, String value) {
@@ -166,6 +179,35 @@ final class NativeCallbacks {
             return filter.keep(collectionID, collectionName, docID, fieldsJSON);
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    /**
+     * The key the keyring `handle` names stores under `name`, or null when it
+     * stores none. A keyring released with its node, or one that throws,
+     * fails: the exception reaches the native layer, which stops the node
+     * rather than fall back to its store. DefraDB waits for the answer, so it
+     * runs on DefraDB's thread.
+     */
+    static byte[] keyringGet(long handle, String name) throws Exception {
+        DefraPeerKeyring keyring = KEYRINGS.get(handle);
+        if (keyring == null) {
+            throw new IllegalStateException("the node's peer keyring was released");
+        }
+        return keyring.get(name);
+    }
+
+    /** Stores `key` under `name` in the keyring `handle` names: 0 once stored, 1 on failure. */
+    static int keyringSet(long handle, String name, byte[] key) {
+        DefraPeerKeyring keyring = KEYRINGS.get(handle);
+        if (keyring == null) {
+            return 1;
+        }
+        try {
+            keyring.set(name, key);
+            return 0;
+        } catch (Throwable t) {
+            return 1;
         }
     }
 }

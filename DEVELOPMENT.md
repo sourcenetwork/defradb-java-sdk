@@ -33,8 +33,8 @@ The script:
 
 Options:
 
-- `--features <list>` replaces the `ffi` crate's default features for the desktop library, for example `--features native,wasmtime-runtime,vera,libp2p,profiling` to add profiling to the defaults.
-- `--android-features <list>` sets the Android library's features (default `native,iroh`).
+- `--features <list>` replaces the `ffi` crate's default features for the desktop library, for example `--features native,wasmtime-runtime,p2p,profiling` to add profiling to the defaults (`native`, `wasmtime-runtime` and `p2p`, which runs P2P over pinc).
+- `--android-features <list>` sets the Android library's features (default `native,p2p`: P2P over pinc).
 - `--cleanup` removes the generated header and native libraries after successful packaging.
 - `--help` displays usage.
 

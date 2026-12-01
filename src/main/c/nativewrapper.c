@@ -432,6 +432,8 @@ static jclass callbacks_class;
 static jmethodID callbacks_deliver_query;
 static jmethodID callbacks_sign;
 static jmethodID callbacks_keep;
+static jmethodID callbacks_keyring_get;
+static jmethodID callbacks_keyring_set;
 static pthread_key_t detach_key;
 
 // The destructor of detach_key: runs as a thread the wrapper attached exits.
@@ -560,6 +562,73 @@ static int on_replication_filter(uintptr_t context, const char* collection_id, c
     }
     (*env)->PopLocalFrame(env, NULL);
     return keep;
+}
+
+// Any status other than 0 and DEFRA_KEYRING_NOT_FOUND is a keystore failure,
+// which stops the node rather than fall back to its store.
+#define KEYRING_FAILED (DEFRA_KEYRING_NOT_FOUND + 1)
+
+// A DefraKeyringGetCallback: reads the key the Java keyring `context` names
+// stores under `name`. It writes the key when it fits in `out_key_capacity`
+// and its length either way. The node calls it on its network thread, which
+// attaches to the JVM here, and waits for the answer.
+static int on_keyring_get(uintptr_t context, const char* name, uint8_t* out_key, uintptr_t out_key_capacity, uintptr_t* out_key_len) {
+    JNIEnv* env = attached_env();
+    if (env == NULL) {
+        return KEYRING_FAILED;
+    }
+    if ((*env)->PushLocalFrame(env, 4) != 0) {
+        clear_exception(env);
+        return KEYRING_FAILED;
+    }
+    int status = KEYRING_FAILED;
+    jstring name_string = string_from_utf8(env, name);
+    if (!clear_exception(env)) {
+        jbyteArray key = (jbyteArray)(*env)->CallStaticObjectMethod(env, callbacks_class, callbacks_keyring_get,
+            (jlong)context, name_string);
+        if (clear_exception(env)) {
+            status = KEYRING_FAILED;
+        } else if (key == NULL) {
+            status = DEFRA_KEYRING_NOT_FOUND;
+        } else {
+            jsize len = (*env)->GetArrayLength(env, key);
+            *out_key_len = (uintptr_t)len;
+            if ((uintptr_t)len <= out_key_capacity) {
+                (*env)->GetByteArrayRegion(env, key, 0, len, (jbyte*)out_key);
+            }
+            status = clear_exception(env) ? KEYRING_FAILED : 0;
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return status;
+}
+
+// A DefraKeyringSetCallback: stores `key_len` bytes under `name` in the Java
+// keyring `context` names, replacing any key stored there.
+static int on_keyring_set(uintptr_t context, const char* name, const uint8_t* key, uintptr_t key_len) {
+    JNIEnv* env = attached_env();
+    if (env == NULL) {
+        return KEYRING_FAILED;
+    }
+    if ((*env)->PushLocalFrame(env, 4) != 0) {
+        clear_exception(env);
+        return KEYRING_FAILED;
+    }
+    int status = KEYRING_FAILED;
+    jstring name_string = string_from_utf8(env, name);
+    jbyteArray key_bytes = (*env)->NewByteArray(env, (jsize)key_len);
+    if (key_bytes != NULL) {
+        (*env)->SetByteArrayRegion(env, key_bytes, 0, (jsize)key_len, (const jbyte*)key);
+    }
+    if (!clear_exception(env) && key_bytes != NULL) {
+        status = (int)(*env)->CallStaticIntMethod(env, callbacks_class, callbacks_keyring_set,
+            (jlong)context, name_string, key_bytes);
+        if (clear_exception(env) || status != 0) {
+            status = KEYRING_FAILED;
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return status;
 }
 
 // NativeCallbacks.CompleteSignNative: reports a signature Java finished.
@@ -1103,7 +1172,7 @@ static jobject view_refresh(JNIEnv* env, jobject thiz, jlong target, jobject opt
 // Nodes
 //=============================================================================
 
-static jobject node_new(JNIEnv* env, jobject thiz, jobject options, jlong replication_filter) {
+static jobject node_new(JNIEnv* env, jobject thiz, jobject options, jlong replication_filter, jlong peer_keyring) {
     UNUSED(thiz);
     if (options == NULL) {
         throw_null(env, "node init options must not be null");
@@ -1171,16 +1240,8 @@ static jobject node_new(JNIEnv* env, jobject thiz, jobject options, jlong replic
     opts.vera_chain_id = field_str(&a, options, cls, "veraChainID");
     opts.vera_signer_key = field_bytes(&a, options, cls, "veraSignerKey", &opts.vera_signer_key_len);
     secret(&a, opts.vera_signer_key, (size_t)opts.vera_signer_key_len);
-    opts.p2p_transport = field_str(&a, options, cls, "p2pTransport");
-    opts.iroh_relay_url = field_str(&a, options, cls, "irohRelayURL");
-    opts.iroh_relay_mode = field_str(&a, options, cls, "irohRelayMode");
-    opts.iroh_relay_urls_json = field_str(&a, options, cls, "irohRelayURLsJSON");
-    opts.iroh_bind_addr = field_str(&a, options, cls, "irohBindAddress");
-    opts.iroh_bind_port = (uint16_t)field_int(&a, options, cls, "irohBindPort");
-    opts.iroh_disable_discovery = field_bool(&a, options, cls, "irohDisableDiscovery");
-    opts.iroh_discovery_origin_domain = field_str(&a, options, cls, "irohDiscoveryOriginDomain");
-    opts.iroh_pkarr_relay_url = field_str(&a, options, cls, "irohPkarrRelayURL");
-    opts.iroh_key_path = field_str(&a, options, cls, "irohKeyPath");
+    opts.pinc_hubs = field_str(&a, options, cls, "pincHubs");
+    opts.pinc_allowed_peers = field_str(&a, options, cls, "pincAllowedPeers");
     opts.max_concurrent_dag_fetches = (uintptr_t)field_long(&a, options, cls, "maxConcurrentDAGFetches");
     opts.max_concurrent_push_tasks = (uintptr_t)field_long(&a, options, cls, "maxConcurrentPushTasks");
     opts.max_doc_sync_request_doc_ids = (uintptr_t)field_long(&a, options, cls, "maxDocSyncRequestDocIDs");
@@ -1191,10 +1252,11 @@ static jobject node_new(JNIEnv* env, jobject thiz, jobject options, jlong replic
         opts.replication_filter = on_replication_filter;
         opts.replication_filter_context = H(replication_filter);
     }
-    opts.p2p_resource_memory_mib = (uint64_t)field_long(&a, options, cls, "p2pResourceMemoryMiB");
-    opts.p2p_resource_file_descriptors = (uint64_t)field_long(&a, options, cls, "p2pResourceFileDescriptors");
-    opts.p2p_max_streams_per_peer = (uintptr_t)field_long(&a, options, cls, "p2pMaxStreamsPerPeer");
-    opts.disable_p2p_listen = field_bool(&a, options, cls, "disableP2PListen");
+    if (peer_keyring != 0) {
+        opts.peer_keyring_get = on_keyring_get;
+        opts.peer_keyring_set = on_keyring_set;
+        opts.peer_keyring_context = H(peer_keyring);
+    }
     (*env)->DeleteLocalRef(env, cls);
 
     if (abandoned(&a)) return NULL;
@@ -1687,7 +1749,7 @@ static const JNINativeMethod node_natives[] = {
     M("IdentityNewNative", "(" S ")Lsource/defra/DefraIdentityResult;", identity_new),
     M("NewIdentityFromPrivateKeyNative", "(" S ")Lsource/defra/DefraIdentityResult;", identity_new_from_private_key),
     M("NodeCloseNative", "(J)" R, node_close),
-    M("NewNodeNative", "(Lsource/defra/DefraNodeInitOptions;J)Lsource/defra/DefraNewNodeResult;", node_new),
+    M("NewNodeNative", "(Lsource/defra/DefraNodeInitOptions;JJ)Lsource/defra/DefraNewNodeResult;", node_new),
     M("GetNodeOptionsNative", "(J)" R, node_options),
     M("AddP2PCollectionNative", "(J" S "J)" R, p2p_collection_add),
     M("DeleteP2PCollectionNative", "(J" S "J)" R, p2p_collection_delete),
@@ -1793,7 +1855,10 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     callbacks_deliver_query = (*env)->GetStaticMethodID(env, callbacks_class, "deliverQuery", "(JI" S S ")V");
     callbacks_sign = (*env)->GetStaticMethodID(env, callbacks_class, "sign", "(J" S S "[BJ)I");
     callbacks_keep = (*env)->GetStaticMethodID(env, callbacks_class, "keep", "(J" S S S S ")Z");
-    if (callbacks_class == NULL || callbacks_deliver_query == NULL || callbacks_sign == NULL || callbacks_keep == NULL) {
+    callbacks_keyring_get = (*env)->GetStaticMethodID(env, callbacks_class, "keyringGet", "(J" S ")[B");
+    callbacks_keyring_set = (*env)->GetStaticMethodID(env, callbacks_class, "keyringSet", "(J" S "[B)I");
+    if (callbacks_class == NULL || callbacks_deliver_query == NULL || callbacks_sign == NULL || callbacks_keep == NULL
+        || callbacks_keyring_get == NULL || callbacks_keyring_set == NULL) {
         return JNI_ERR;
     }
     if (resolve(env, "source/defra/DefraResult", "(I" S S ")V", &result_class, &result_ctor) != 0
