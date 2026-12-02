@@ -6,3 +6,4 @@ src/main/c/*.h
 src/main/macosLibs/
 test-out/
 __pycache__/
+android-studio-wizard/config.ini

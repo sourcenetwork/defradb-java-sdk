@@ -15,6 +15,7 @@ Read the DefraDB documentation at [docs.source.network](https://docs.source.netw
 - [Build](#build)
 - [Use on macOS or Linux](#use-on-macos-or-linux)
 - [Use on Android](#use-on-android)
+  - [Create an Android Studio project](#create-an-android-studio-project)
 - [Start a node](#start-a-node)
 - [Documentation](#documentation)
 - [Community](#community)
@@ -100,9 +101,19 @@ android {
 
 Android does not let apps use io_uring, so when the SDK loads on Android it sets `NUCLEI_BACKEND=epoll` for DefraDB's network runtime. An app that sets the variable before loading the SDK keeps its own value.
 
+### Create an Android Studio project
+
+`android-studio-wizard/wizard.py` creates a ready-to-open Android Studio project that links the AAR. Its `MainActivity` starts a DefraDB node, adds a collection and a document, and shows the result of a query. It needs Python 3.8 or later and runs on Windows, macOS, and Linux:
+
+```shell
+python3 android-studio-wizard/wizard.py
+```
+
+The wizard offers the AAR in `build/outputs/aar` if there is one; on Linux and macOS it can also run `build.sh --android` to build it. It then asks for the package name, app name, and project folder. To set these in advance, copy `android-studio-wizard/config.example.ini` to `android-studio-wizard/config.ini` and fill it in; the wizard then only asks where to create the project, with the configured folder as the default. Run without a terminal, as in CI, it asks nothing.
+
 ## Start a node
 
-The following creates an in-memory node with peer-to-peer networking turned off. The embedded node never starts an HTTP API server; peer-to-peer networking starts by default unless `disableP2P` is set:
+The following creates an in-memory node. The embedded node never starts an HTTP API server, and `DefraNodeInitOptions` turns peer-to-peer networking off by default; set `disableP2P` to `false` to start it:
 
 ```java
 import source.defra.DefraException;
@@ -113,7 +124,6 @@ public final class Example {
     public static void main(String[] args) {
         DefraNodeInitOptions options = new DefraNodeInitOptions();
         options.inMemory = true;
-        options.disableP2P = true;
 
         try {
             DefraNode node = new DefraNode(options);
