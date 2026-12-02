@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-create_defra_android - scaffold an Android Studio project linked against a DefraDB .aar.
+wizard.py - scaffold an Android Studio project linked against a DefraDB .aar.
 
 Takes no arguments. Run it and it looks for config.ini in the current folder,
-then next to this script. If found, those values are used, though you are still
-asked where to create the project (PROJECT_DIRECTORY is the default answer);
-otherwise you are prompted for each value (and offered to save them to config.ini). Works on Windows, macOS and Linux
+then next to this script (config.example.ini shows the format). If found, those
+values are used, though you are still asked where to create the project
+(PROJECT_DIRECTORY is the default answer); otherwise you are prompted for each
+value and offered to save them to config.ini. Works on Windows, macOS and Linux
 with Python 3.8+ and no third-party packages.
 
 Finding the .aar:
@@ -34,6 +35,7 @@ Relative paths in a config file are resolved against the config file's folder.
 """
 
 import configparser
+import hashlib
 import io
 import os
 import platform
@@ -82,6 +84,11 @@ JAVA_KEYWORDS = {
 
 WRAPPER_BASE = "https://raw.githubusercontent.com/gradle/gradle/v{ver}/"
 WRAPPER_FILES = ["gradlew", "gradlew.bat", "gradle/wrapper/gradle-wrapper.jar"]
+# Gradle's published SHA-256 checksums for the wrapper jar and the distribution.
+GRADLE_SHA256 = "https://services.gradle.org/distributions/gradle-{ver}-{kind}.sha256"
+
+# The ABIs an app needs: x86_64 for the emulator, arm64-v8a for devices.
+NEEDED_ABIS = {"x86_64": "the emulator", "arm64-v8a": "real devices"}
 
 
 class ConfigError(Exception):
@@ -315,6 +322,19 @@ def validate_all(raw, base: Path, skip=()):
     return cfg, errors
 
 
+def interactive() -> bool:
+    """Whether someone can answer questions on stdin."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        return False
+    if os.name == "nt":  # On Windows isatty() is also true for NUL; only a console counts.
+        import ctypes
+        import msvcrt
+        mode = ctypes.c_uint32()
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    return True
+
+
 def ask_value(key, label, default=None):
     """Ask for one value, re-asking until it validates. Returns (raw, validated)."""
     while True:
@@ -333,10 +353,10 @@ def ask_yes_no(question, default=True):
 
 def prompt_values():
     """Ask for each required value, re-asking until it validates."""
-    if not sys.stdin.isatty():
+    if not interactive():
         raise ConfigError("No config.ini found and input isn't interactive, so I can't ask "
-                          "for values. Create a config.ini next to this script "
-                          "(see config.example.ini).")
+                          "for values. Copy config.example.ini to config.ini next to this "
+                          "script or in the current folder, and edit it.")
     print("No config file found - please enter the project settings.\n")
     raw, cfg = {}, {}
     defaults = {"APP_NAME": "DefraApp", "PACKAGE_NAME": "com.example.defraapp"}
@@ -443,7 +463,7 @@ def build_aar(cfg):
 def choose_aar(cfg):
     """Offer the SDK's built AAR, else offer to build one, else use DEFRA_AAR_PATH or ask."""
     configured = cfg.get("DEFRA_AAR_PATH")
-    interactive = sys.stdin.isatty()
+    can_ask = interactive()
     # build.sh's Android build supports only Linux and macOS hosts.
     can_build = BUILD_SCRIPT.is_file() and platform.system() in ("Linux", "Darwin")
     instead = f" instead of DEFRA_AAR_PATH ({configured})" if configured else ""
@@ -458,16 +478,16 @@ def choose_aar(cfg):
     if built:
         when = datetime.fromtimestamp(built.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
         print(f"\nFound a built AAR: {built} (built {when})")
-        if not interactive:
+        if not can_ask:
             return configured or built
         if ask_yes_no(f"Use it{instead}?"):
             return built
         if can_build and ask_yes_no("Rebuild it now with build.sh?", default=False):
             return build_aar(cfg)
-    elif not can_build and interactive and BUILD_SCRIPT.is_file():
+    elif not can_build and can_ask and BUILD_SCRIPT.is_file():
         print(f"\nNo AAR found in {BUILT_AAR.parent}. Building one needs a Linux or macOS "
               "host, so it can't be built here.")
-    elif can_build and interactive:
+    elif can_build and can_ask:
         print(f"\nNo AAR found in {BUILT_AAR.parent}.")
         if ask_yes_no(f"Build one now with build.sh --android{instead}?", default=not configured):
             return build_aar(cfg)
@@ -475,7 +495,7 @@ def choose_aar(cfg):
     if configured:
         print(f"Using DEFRA_AAR_PATH = {configured}")
         return configured
-    if not interactive:
+    if not can_ask:
         raise ConfigError("no .aar to link. Set DEFRA_AAR_PATH in config.ini, or build one with "
                           "../build.sh --defra-dir <defradb.rs> --android.")
     _, aar = ask_value("DEFRA_AAR_PATH", "Path to the DefraDB .aar file")
@@ -521,20 +541,42 @@ def inspect_aar(aar: Path, limit=40):
     return classes[:limit], abis
 
 
+def _download(url) -> bytes:
+    with urllib.request.urlopen(url, timeout=30) as r:
+        return r.read()
+
+
+def published_sha256(gradle_ver, kind):
+    """Gradle's published checksum for gradle-<ver>-<kind>, e.g. kind 'wrapper.jar'."""
+    text = _download(GRADLE_SHA256.format(ver=gradle_ver, kind=kind)).decode("ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        raise ValueError(f"unexpected checksum file for gradle-{gradle_ver}-{kind}")
+    return text
+
+
 def fetch_wrapper(out: Path, gradle_ver: str) -> bool:
+    """Download gradlew, gradlew.bat and the wrapper jar, writing them only if the
+    jar matches Gradle's published checksum."""
     base = WRAPPER_BASE.format(ver=gradle_ver)
     try:
-        for rel in WRAPPER_FILES:
-            dest = out / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with urllib.request.urlopen(base + rel, timeout=30) as r:
-                dest.write_bytes(r.read())
-        gw = out / "gradlew"
-        gw.chmod(gw.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        return True
+        expected = published_sha256(gradle_ver, "wrapper.jar")
+        files = {rel: _download(base + rel) for rel in WRAPPER_FILES}
     except Exception as e:
         print(f"  ! Couldn't download the Gradle wrapper ({e}).")
         return False
+    actual = hashlib.sha256(files["gradle/wrapper/gradle-wrapper.jar"]).hexdigest()
+    if actual != expected:
+        print(f"  ! The downloaded gradle-wrapper.jar doesn't match Gradle's published "
+              f"checksum for {gradle_ver} (expected {expected}, got {actual}), so it "
+              "wasn't saved.")
+        return False
+    for rel, data in files.items():
+        dest = out / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    gw = out / "gradlew"
+    gw.chmod(gw.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return True
 
 
 # ====================================================================== templates
@@ -615,11 +657,13 @@ android.nonTransitiveRClass=true
 '''
 
 
-def gradle_wrapper_properties(ver):
+def gradle_wrapper_properties(ver, dist_sha256=None):
+    # With distributionSha256Sum the wrapper refuses a distribution that doesn't match.
+    sha_line = f"distributionSha256Sum={dist_sha256}\n" if dist_sha256 else ""
     return f'''
 distributionBase=GRADLE_USER_HOME
 distributionPath=wrapper/dists
-distributionUrl=https\\://services.gradle.org/distributions/gradle-{ver}-bin.zip
+{sha_line}distributionUrl=https\\://services.gradle.org/distributions/gradle-{ver}-bin.zip
 networkTimeout=10000
 validateDistributionUrl=true
 zipStoreBase=GRADLE_USER_HOME
@@ -732,11 +776,11 @@ public class MainActivity extends Activity {{
                 node.addCollection(SCHEMA);
                 show("Added collection: " + SCHEMA);
             }}
-            String chris = node.executeQuery(
-                    "{{ User(filter: {{name: {{_eq: \\"Chris\\"}}}}) {{ _docID }} }}", "", "");
-            if (!chris.contains("_docID")) {{
-                node.addDocument("{{\\"name\\": \\"Chris\\", \\"age\\": 37}}", false, "", users);
-                show("Added document: name Chris, age 37");
+            String alice = node.executeQuery(
+                    "{{ User(filter: {{name: {{_eq: \\"Alice\\"}}}}) {{ _docID }} }}", "", "");
+            if (!alice.contains("_docID")) {{
+                node.addDocument("{{\\"name\\": \\"Alice\\", \\"age\\": 30}}", false, "", users);
+                show("Added document: name Alice, age 30");
             }}
 
             String result = node.executeQuery("{{ User {{ name age }} }}", "", "");
@@ -828,8 +872,14 @@ def generate(cfg):
     write(out / "settings.gradle.kts", settings_gradle(name))
     write(out / "build.gradle.kts", root_build_gradle(cfg["AGP_VERSION"]))
     write(out / "gradle.properties", GRADLE_PROPERTIES)
+    try:
+        dist_sha256 = published_sha256(cfg["GRADLE_VERSION"], "bin.zip")
+    except Exception as e:
+        dist_sha256 = None
+        print(f"  ! Couldn't get Gradle's checksum for the {cfg['GRADLE_VERSION']} "
+              f"distribution ({e}), so gradle-wrapper.properties won't verify it.")
     write(out / "gradle/wrapper/gradle-wrapper.properties",
-          gradle_wrapper_properties(cfg["GRADLE_VERSION"]))
+          gradle_wrapper_properties(cfg["GRADLE_VERSION"], dist_sha256))
     write(out / ".gitignore", GITIGNORE)
 
     app = out / "app"
@@ -857,6 +907,15 @@ def generate(cfg):
     if not abis:
         print("\n  ! Warning: the .aar has no jni/<abi>/*.so files, so the app will fail to"
               " load DefraDB's native library at runtime.")
+    else:
+        for abi, where in NEEDED_ABIS.items():
+            if abi not in abis:
+                print(f"\n  ! Warning: the .aar has no {abi} library, so the app will crash on"
+                      f" {where} when it loads DefraDB.")
+    if sdk and not (Path(sdk) / "platforms" / f"android-{cfg['COMPILE_SDK']}").is_dir():
+        print(f"\n  ! Warning: the Android SDK at {sdk} has no API {cfg['COMPILE_SDK']} platform,"
+              f" which COMPILE_SDK needs. Install it with the SDK Manager, or"
+              f" sdkmanager \"platforms;android-{cfg['COMPILE_SDK']}\".")
     print("\nNext: open the folder in Android Studio (File > Open).")
 
 
@@ -885,8 +944,8 @@ def main():
                 print(f"  ! Ignoring unrecognized keys: {', '.join(unknown)}")
             # Interactively, the project location is always asked for, with the
             # config value as the default.
-            interactive = sys.stdin.isatty()
-            skip = ("PROJECT_DIRECTORY",) if interactive else ()
+            can_ask = interactive()
+            skip = ("PROJECT_DIRECTORY",) if can_ask else ()
             cfg, errors = validate_all(raw, cfg_path.parent, skip)
             if errors:
                 print(f"\nError: {cfg_path.name} has {len(errors)} problem(s):", file=sys.stderr)
@@ -897,7 +956,7 @@ def main():
             for k in REQUIRED:
                 if k not in skip:
                     print(f"  {k:<18} = {cfg[k]}")
-            if interactive:
+            if can_ask:
                 configured = raw.get("PROJECT_DIRECTORY", "")
                 default = (_resolve(configured, cfg_path.parent) if configured
                            else Path.cwd() / cfg["APP_NAME"].replace(" ", ""))
