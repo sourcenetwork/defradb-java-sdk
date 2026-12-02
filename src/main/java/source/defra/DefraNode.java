@@ -95,7 +95,7 @@ public class DefraNode {
 
     // Node Lifecycle
     private native DefraResult NodeCloseNative(long nodePtr);
-    private native DefraNewNodeResult NewNodeNative(DefraNodeInitOptions options, long replicationFilterHandle);
+    private native DefraNewNodeResult NewNodeNative(DefraNodeInitOptions options, long replicationFilterHandle, long peerKeyringHandle);
     private native DefraResult GetNodeOptionsNative(long nodePtr);
 
     // P2P Methods
@@ -155,6 +155,7 @@ public class DefraNode {
 	// Private members
     private long nodePtr;
     private long replicationFilterHandle;
+    private long peerKeyringHandle;
 	private static class ActiveSubscription {
 		final String handle;
 		final Consumer<String> callback;
@@ -181,13 +182,27 @@ public class DefraNode {
 		long filter = options != null && options.replicationFilter != null
 			? NativeCallbacks.filter(options.replicationFilter)
 			: 0;
-		DefraNewNodeResult result = NewNodeNative(options, filter);
+		// The keyring stays registered until the node closes: the node may
+		// call it for as long as it runs.
+		long keyring = options != null && options.peerKeyring != null
+			? NativeCallbacks.keyring(options.peerKeyring)
+			: 0;
+		DefraNewNodeResult result;
+		try {
+			result = NewNodeNative(options, filter, keyring);
+		} catch (RuntimeException | Error e) {
+			NativeCallbacks.releaseFilter(filter);
+			NativeCallbacks.releaseKeyring(keyring);
+			throw e;
+		}
 		if (result.status != 0) {
 			NativeCallbacks.releaseFilter(filter);
+			NativeCallbacks.releaseKeyring(keyring);
 			this.nodePtr = 0;
 			throw new DefraException(result.error);
 		}
 		this.replicationFilterHandle = filter;
+		this.peerKeyringHandle = keyring;
 		this.nodePtr = result.nodePtr;
         // Create a dispatcher thread for handling subscription and callback execution
 		this.dispatcherThread = new Thread(() -> {
@@ -226,6 +241,7 @@ public class DefraNode {
             throw new DefraException(result.error);
         }
         NativeCallbacks.releaseFilter(this.replicationFilterHandle);
+        NativeCallbacks.releaseKeyring(this.peerKeyringHandle);
     }
 
     // ACP Methods

@@ -10,7 +10,7 @@ macos_present=false
 cleanup=false
 defra_dir=""
 desktop_features=""
-android_features="native,iroh"
+android_features="native,p2p"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {

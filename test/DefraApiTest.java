@@ -21,6 +21,7 @@ import source.defra.DefraException;
 import source.defra.DefraIdentity;
 import source.defra.DefraNode;
 import source.defra.DefraNodeInitOptions;
+import source.defra.DefraPeerKeyring;
 import source.defra.DefraTransaction;
 
 /**
@@ -245,6 +246,7 @@ public class DefraApiTest {
 
         documentAccessControl(node, owner, reader);
         rustAdditions(node, owner, collection);
+        pincOptions();
         rest(node, docID);
     }
 
@@ -380,7 +382,7 @@ public class DefraApiTest {
         DefraNodeInitOptions p2pOptions = new DefraNodeInitOptions();
         p2pOptions.inMemory = true;
         p2pOptions.disableP2P = false;
-        p2pOptions.listeningAddresses = "/ip4/127.0.0.1/tcp/0";
+        p2pOptions.listeningAddresses = "127.0.0.1:0";
         DefraNode p2p = (DefraNode) ok("new DefraNode with P2P", () -> new DefraNode(p2pOptions));
         if (p2p != null) {
             ok("p2p addCollection", () -> p2p.addCollection("type User { name: String }"));
@@ -395,8 +397,8 @@ public class DefraApiTest {
             ok("listP2PDocuments", p2p::listP2PDocuments);
             reaches("deleteP2PDocument", () -> p2p.deleteP2PDocument(p2pDocID));
             ok("listP2PReplicators", p2p::listP2PReplicators);
-            reaches("connectP2PPeers", () -> p2p.connectP2PPeers("/ip4/127.0.0.1/tcp/1/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN"));
-            reaches("disconnectP2PPeers", () -> p2p.disconnectP2PPeers("12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN"));
+            reaches("connectP2PPeers", () -> p2p.connectP2PPeers("12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN@127.0.0.1:1"));
+            reaches("disconnectP2PPeers", () -> p2p.disconnectP2PPeers("12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN@127.0.0.1:1"));
             reaches("addP2PReplicator", () -> p2p.addP2PReplicator("User", info == null ? "" : info));
             reaches("deleteP2PReplicator", () -> p2p.deleteP2PReplicator("User", "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN"));
             reaches("syncP2PDocuments", () -> p2p.syncP2PDocuments("User", p2pDocID, 1000L));
@@ -495,9 +497,10 @@ public class DefraApiTest {
         return new Object[] { pair, hex.toString(), "did:key:z" + base58(multicodec) };
     }
 
+    /** The loopback pinc addresses ({@code <peer id>@127.0.0.1:<port>}) in getP2PInfo's JSON array. */
     static List<String> addresses(String info) {
         List<String> found = new ArrayList<>();
-        Matcher m = Pattern.compile("/ip4/127\\.0\\.0\\.1/tcp/\\d+/p2p/\\w+").matcher(info == null ? "" : info);
+        Matcher m = Pattern.compile("[^\"\\s,\\[\\]]+@127\\.0\\.0\\.1:\\d+").matcher(info == null ? "" : info);
         while (m.find()) found.add(m.group());
         return found;
     }
@@ -612,7 +615,7 @@ public class DefraApiTest {
         DefraNodeInitOptions receiverOptions = new DefraNodeInitOptions();
         receiverOptions.inMemory = true;
         receiverOptions.disableP2P = false;
-        receiverOptions.listeningAddresses = "/ip4/127.0.0.1/tcp/0";
+        receiverOptions.listeningAddresses = "127.0.0.1:0";
         receiverOptions.replicationFilter = (collectionID, collectionName, docID, fieldsJSON) -> {
             asked.incrementAndGet();
             return !fieldsJSON.contains("skip");
@@ -620,7 +623,7 @@ public class DefraApiTest {
         DefraNodeInitOptions senderOptions = new DefraNodeInitOptions();
         senderOptions.inMemory = true;
         senderOptions.disableP2P = false;
-        senderOptions.listeningAddresses = "/ip4/127.0.0.1/tcp/0";
+        senderOptions.listeningAddresses = "127.0.0.1:0";
         DefraNode receiver = (DefraNode) ok("new receiver with a replication filter", () -> new DefraNode(receiverOptions));
         DefraNode sender = (DefraNode) ok("new sender", () -> new DefraNode(senderOptions));
         if (receiver != null && sender != null) {
@@ -664,11 +667,107 @@ public class DefraApiTest {
             reaches("getShareableAddress", () -> sender.getShareableAddress(null));
             reaches("getSyncStatus", () -> sender.getSyncStatus(null));
             reaches("notifyNetworkChange", () -> sender.notifyNetworkChange(null));
-            String receiverPeer = receiverAddresses.isEmpty() ? "" : receiverAddresses.get(0).replaceAll(".*/p2p/", "");
+            String receiverPeer = receiverAddresses.isEmpty() ? "" : receiverAddresses.get(0).replaceAll("@.*", "");
             reaches("getPeerDetails", () -> sender.getPeerDetails(receiverPeer, null));
         }
         if (sender != null) ok("close sender", () -> { sender.close(); return null; });
         if (receiver != null) ok("close receiver", () -> { receiver.close(); return null; });
+    }
+
+    /** A keyring in a map, recording each call. */
+    static class MemoryKeyring implements DefraPeerKeyring {
+        final java.util.Map<String, byte[]> keys = new java.util.concurrent.ConcurrentHashMap<>();
+        final List<String> calls = java.util.Collections.synchronizedList(new ArrayList<>());
+
+        @Override
+        public byte[] get(String name) throws Exception {
+            calls.add("get " + name);
+            return keys.get(name);
+        }
+
+        @Override
+        public void set(String name, byte[] key) throws Exception {
+            calls.add("set " + name);
+            keys.put(name, key.clone());
+        }
+    }
+
+    /** The peer ID in a node's first pinc address, once it listens. */
+    static String peerIDOf(DefraNode node) throws Exception {
+        for (int i = 0; i < 50; i++) {
+            List<String> found = addresses(node.getP2PInfo());
+            if (!found.isEmpty()) {
+                return found.get(0).replaceAll("@.*", "");
+            }
+            Thread.sleep(200);
+        }
+        return null;
+    }
+
+    static DefraNodeInitOptions pincNode(String path, DefraPeerKeyring keyring) {
+        DefraNodeInitOptions options = new DefraNodeInitOptions();
+        options.dbPath = path;
+        options.disableP2P = false;
+        options.listeningAddresses = "127.0.0.1:0";
+        options.peerKeyring = keyring;
+        return options;
+    }
+
+    /** The pinc fields of DefraNodeInitOptions, and the host peer keyring. */
+    static void pincOptions() throws Exception {
+        DefraNodeInitOptions two = new DefraNodeInitOptions();
+        two.inMemory = true;
+        two.disableP2P = false;
+        two.listeningAddresses = "127.0.0.1:0,127.0.0.1:0";
+        refuses("listeningAddresses is one address", "one address", () -> new DefraNode(two));
+        DefraNodeInitOptions multiaddr = new DefraNodeInitOptions();
+        multiaddr.inMemory = true;
+        multiaddr.disableP2P = false;
+        multiaddr.listeningAddresses = "/ip4/127.0.0.1/udp/0";
+        refuses("a multiaddr is not a pinc address", "listening address", () -> new DefraNode(multiaddr));
+        DefraNodeInitOptions allowedOptions = new DefraNodeInitOptions();
+        allowedOptions.inMemory = true;
+        allowedOptions.disableP2P = false;
+        allowedOptions.listeningAddresses = "127.0.0.1:0";
+        allowedOptions.pincAllowedPeers = "0000000000000000000000000000000000000000000000000000000000000000";
+        DefraNode allowed = (DefraNode) ok("new DefraNode with pincAllowedPeers", () -> new DefraNode(allowedOptions));
+        if (allowed != null) ok("close pincAllowedPeers node", () -> { allowed.close(); return null; });
+
+        File directory = Files.createTempDirectory("defra-keyring").toFile();
+        String path = new File(directory, "node").getPath();
+        MemoryKeyring keyring = new MemoryKeyring();
+        DefraNode first = (DefraNode) ok("new DefraNode with a peer keyring", () -> new DefraNode(pincNode(path, keyring)));
+        if (first == null) {
+            return;
+        }
+        String firstID = peerIDOf(first);
+        ok("close keyring node", () -> { first.close(); return null; });
+        check("the node stores its peer key in the keyring", keyring.calls.contains("set peer-key"), keyring.calls.toString());
+        byte[] stored = keyring.keys.get("peer-key");
+        check("the key is not empty", stored != null && stored.length > 0, "no key");
+
+        DefraNode again = (DefraNode) ok("reopen with the keyring", () -> new DefraNode(pincNode(path, keyring)));
+        if (again != null) {
+            String againID = peerIDOf(again);
+            check("the keyring keeps the peer ID", firstID != null && firstID.equals(againID), firstID + " then " + againID);
+            ok("close reopened keyring node", () -> { again.close(); return null; });
+        }
+        refuses("a keyring store opened without its keyring", "", () -> {
+            new DefraNode(pincNode(path, null)).close();
+            return null;
+        });
+
+        MemoryKeyring failing = new MemoryKeyring() {
+            @Override
+            public byte[] get(String name) throws Exception {
+                throw new java.io.IOException("keystore locked");
+            }
+        };
+        String fresh = new File(directory, "fresh").getPath();
+        refuses("a failing keyring stops the node", "", () -> {
+            new DefraNode(pincNode(fresh, failing)).close();
+            return null;
+        });
     }
 
     static void report() {
