@@ -447,9 +447,11 @@ def build_command(defra_dir):
 
 def build_aar(cfg):
     defra_dir = cfg.get("DEFRA_RS_DIR")
-    if not defra_dir:
+    while not defra_dir:
         _, defra_dir = ask_value("DEFRA_RS_DIR", "Path to your defradb.rs checkout")
-        cfg["DEFRA_RS_DIR"] = defra_dir
+        if not defra_dir:
+            print("  Error: a defradb.rs checkout is required to build the AAR.\n")
+    cfg["DEFRA_RS_DIR"] = defra_dir
     cmd = build_command(defra_dir)
     print(f"\nBuilding the AAR (the first build takes a while):\n$ {' '.join(cmd)}\n", flush=True)
     rc = subprocess.run(cmd, cwd=SDK_ROOT).returncode
