@@ -5,7 +5,8 @@ wizard.py - scaffold an Android Studio project linked against a DefraDB .aar.
 Takes no arguments. Run it and it looks for config.ini in the current folder,
 then next to this script (config.example.ini shows the format). If found, those
 values are used, though you are still asked where to create the project
-(PROJECT_DIRECTORY is the default answer); otherwise you are prompted for each
+(PROJECT_DIRECTORY is the default answer) and which MainActivity to start
+from (TEMPLATE is the default answer); otherwise you are prompted for each
 value and offered to save them to config.ini. Works on Windows, macOS and Linux
 with Python 3.8+ and no third-party packages.
 
@@ -30,6 +31,10 @@ Optional config keys:
   AGP_VERSION         Android Gradle Plugin version (default: 8.7.3)
   COMPILE_SDK         compileSdk / targetSdk (default: 35)
   MIN_SDK             minSdk (default: the minSdk the .aar declares, else 21)
+  TEMPLATE            the MainActivity to generate (default: node)
+                        node   starts a DefraDB node, adds a collection and a
+                               document, and shows the result of a query
+                        blank  an empty activity, with the .aar linked
 
 Relative paths in a config file are resolved against the config file's folder.
 """
@@ -69,6 +74,13 @@ OPTIONAL_DEFAULTS = {
     "AGP_VERSION": "8.7.3",
     "COMPILE_SDK": "35",
     "MIN_SDK": "",
+    "TEMPLATE": "node",
+}
+
+# The MainActivity templates: name -> what the generated activity does.
+TEMPLATES = {
+    "node": "starts a DefraDB node, adds a collection and a document, and shows a query",
+    "blank": "an empty activity, with the DefraDB .aar linked",
 }
 
 JAVA_KEYWORDS = {
@@ -234,6 +246,13 @@ def _v_int(key, lo, hi):
     return v
 
 
+def v_template(raw, base=None):
+    name = raw.strip().lower()
+    if name not in TEMPLATES:
+        raise ConfigError(f"TEMPLATE '{raw}' isn't one of: {', '.join(TEMPLATES)}.")
+    return name
+
+
 VALIDATORS = {
     "DEFRA_AAR_PATH": v_aar_optional,
     "DEFRA_RS_DIR": v_defra_rs,
@@ -246,6 +265,7 @@ VALIDATORS = {
     "COMPILE_SDK": _v_int("COMPILE_SDK", 21, 99),
     # Blank: use the minSdk the .aar declares (see resolve_min_sdk).
     "MIN_SDK": lambda raw, base=None: _v_int("MIN_SDK", 16, 99)(raw) if raw else None,
+    "TEMPLATE": v_template,
 }
 
 
@@ -351,6 +371,26 @@ def ask_yes_no(question, default=True):
     return default if ans == "" else ans in ("y", "yes")
 
 
+def ask_template(default="node"):
+    """Ask which MainActivity to generate, by number or name."""
+    names = list(TEMPLATES)
+    print("\nWhich MainActivity should the project start with?")
+    for i, name in enumerate(names, 1):
+        print(f"  {i}. {name:<6} {TEMPLATES[name]}")
+    default_no = names.index(default) + 1
+    while True:
+        ans = input(f"Choose 1-{len(names)} [{default_no}]: ").strip()
+        if ans == "":
+            return default
+        if ans.isdigit() and 1 <= int(ans) <= len(names):
+            return names[int(ans) - 1]
+        try:
+            return v_template(ans)
+        except ConfigError:
+            print(f"  Error: enter a number from 1 to {len(names)}, or one of: "
+                  f"{', '.join(names)}.\n")
+
+
 def prompt_values():
     """Ask for each required value, re-asking until it validates."""
     if not interactive():
@@ -365,6 +405,7 @@ def prompt_values():
             defaults[key] = str(Path.cwd() / raw["APP_NAME"].replace(" ", ""))
         ans, cfg[key] = ask_value(key, label, defaults.get(key))
         raw[key] = str(cfg[key]) if key == "PROJECT_DIRECTORY" else ans
+    raw["TEMPLATE"] = ask_template()
     return raw
 
 
@@ -697,8 +738,55 @@ def manifest(name):
 '''
 
 
-def main_activity(pkg, classes):
-    class_list = "\n".join(f" *   {c}" for c in classes) or " *   (none found)"
+def _class_list(classes):
+    return "\n".join(f" *   {c}" for c in classes) or " *   (none found)"
+
+
+def main_activity(pkg, classes, template="node"):
+    if template == "blank":
+        return blank_activity(pkg, classes)
+    return node_activity(pkg, classes)
+
+
+def blank_activity(pkg, classes):
+    return f'''
+package {pkg};
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+
+/**
+ * An empty activity. The DefraDB .aar is linked from app/libs, so its classes
+ * can be imported; the "node" template of the wizard shows how to start a node.
+ *
+ * Classes found in the linked DefraDB .aar:
+{_class_list(classes)}
+ */
+public class MainActivity extends Activity {{
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {{
+        super.onCreate(savedInstanceState);
+
+        TextView text = new TextView(this);
+        text.setPadding(48, 48, 48, 48);
+        text.setText("Hello, world!");
+
+        // On Android 15 and later, apps targeting API 35+ are drawn edge to edge,
+        // behind the status and navigation bars. fitsSystemWindows insets the
+        // content so it isn't hidden under them.
+        FrameLayout root = new FrameLayout(this);
+        root.setFitsSystemWindows(true);
+        root.addView(text);
+        setContentView(root);
+    }}
+}}
+'''
+
+
+def node_activity(pkg, classes):
     return f'''
 package {pkg};
 
@@ -720,7 +808,7 @@ import source.defra.DefraNodeInitOptions;
  * document to it, and shows the result of querying it.
  *
  * Classes found in the linked DefraDB .aar:
-{class_list}
+{_class_list(classes)}
  */
 public class MainActivity extends Activity {{
 
@@ -887,7 +975,7 @@ def generate(cfg):
           app_build_gradle(pkg, aar.name, cfg["COMPILE_SDK"], cfg["MIN_SDK"]))
     write(app / "src/main/AndroidManifest.xml", manifest(name))
     write(app / "src/main/java" / Path(*pkg.split(".")) / "MainActivity.java",
-          main_activity(pkg, classes))
+          main_activity(pkg, classes, cfg["TEMPLATE"]))
     (app / "libs").mkdir(parents=True, exist_ok=True)
     shutil.copy2(aar, app / "libs" / aar.name)
 
@@ -899,6 +987,7 @@ def generate(cfg):
 
     print(f"\nCreated '{name}' at {out}")
     print(f"  Linked:      app/libs/{aar.name}")
+    print(f"  Template:    {cfg['TEMPLATE']} - {TEMPLATES[cfg['TEMPLATE']]}")
     print(f"  Native ABIs: {', '.join(abis) if abis else 'NONE FOUND'}")
     print(f"  Android SDK: {sdk if sdk else 'not found - Android Studio will ask on first open'}")
     if not wrapper_ok:
@@ -963,6 +1052,9 @@ def main():
                 print()
                 _, cfg["PROJECT_DIRECTORY"] = ask_value(
                     "PROJECT_DIRECTORY", "Where should the project be created?", str(default))
+                cfg["TEMPLATE"] = ask_template(cfg["TEMPLATE"])
+            else:
+                print(f"  {'TEMPLATE':<18} = {cfg['TEMPLATE']}")
             cfg["DEFRA_AAR_PATH"] = choose_aar(cfg)
         else:
             raw = prompt_values()

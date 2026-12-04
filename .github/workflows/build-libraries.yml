@@ -313,6 +313,25 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35"
           ./gradlew --no-daemon assembleDebug
 
+      # The blank template has no DefraDB code to run, so it is only built.
+      - name: Build the blank template
+        run: |
+          mkdir -p wizard-blank
+          cd wizard-blank
+          cat > config.ini <<'EOF'
+          [defra]
+          PACKAGE_NAME = com.example.blankapp
+          APP_NAME = BlankApp
+          PROJECT_DIRECTORY = BlankApp
+          TEMPLATE = blank
+          EOF
+          python3 "$GITHUB_WORKSPACE/android-studio-wizard/wizard.py" < /dev/null
+          if grep -q '^import source\.defra' BlankApp/app/src/main/java/com/example/blankapp/MainActivity.java; then
+            echo "The blank template imports DefraDB classes."; exit 1
+          fi
+          cd BlankApp
+          ./gradlew --no-daemon assembleDebug
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

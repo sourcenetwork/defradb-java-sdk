@@ -103,13 +103,13 @@ Android does not let apps use io_uring, so when the SDK loads on Android it sets
 
 ### Create an Android Studio project
 
-`android-studio-wizard/wizard.py` creates a ready-to-open Android Studio project that links the AAR. Its `MainActivity` starts a DefraDB node, adds a collection and a document, and shows the result of a query. It needs Python 3.8 or later and runs on Windows, macOS, and Linux:
+`android-studio-wizard/wizard.py` creates a ready-to-open Android Studio project that links the AAR. You choose its `MainActivity`: the `node` template starts a DefraDB node, adds a collection and a document, and shows the result of a query; the `blank` template is an empty activity. It needs Python 3.8 or later and runs on Windows, macOS, and Linux:
 
 ```shell
 python3 android-studio-wizard/wizard.py
 ```
 
-The wizard offers the AAR in `build/outputs/aar` if there is one; on Linux and macOS it can also run `build.sh --android` to build it. It then asks for the package name, app name, and project folder. To set these in advance, copy `android-studio-wizard/config.example.ini` to `android-studio-wizard/config.ini` and fill it in; the wizard then only asks where to create the project, with the configured folder as the default. Run without a terminal, as in CI, it asks nothing.
+The wizard offers the AAR in `build/outputs/aar` if there is one; on Linux and macOS it can also run `build.sh --android` to build it. It then asks for the package name, app name, project folder, and template. To set these in advance, copy `android-studio-wizard/config.example.ini` to `android-studio-wizard/config.ini` and fill it in; the wizard then only asks where to create the project and which template to use, with the configured values as the defaults. Run without a terminal, as in CI, it asks nothing.
 
 ## Start a node
 
