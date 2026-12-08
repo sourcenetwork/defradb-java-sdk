@@ -50,6 +50,13 @@ public class DefraNodeInitOptions {
     public boolean disableAPI;
     /** Whether node access control is enabled. */
     public boolean enableNodeACP;
+    /**
+     * Whether the node runs in development mode, as
+     * {@code defradb start --development}: only then does it serve
+     * {@code printDump}, {@code basicExport}, {@code basicImport} and
+     * {@code ACPPurgeNAC}. Off by default.
+     */
+    public boolean enableDevelopment;
     /** Maximum number of retries per transaction; zero uses the DefraDB default. */
     public int maxTransactionRetries;
     /** Store implementation: {@code regolith} (the default) or {@code memory}; {@code badger}, the Go name, means {@code regolith}. */
@@ -157,6 +164,21 @@ public class DefraNodeInitOptions {
     public DefraLinkHost linkHost;
     /** Most local links open at once, 1 to 16; 0 for the default (4). */
     public int maxLinks;
+    /**
+     * Seconds a query or mutation may spend preparing its inputs, and again
+     * on each attempt at running it; a commit already handed over when an
+     * attempt is stopped still lands. 0 for the default (30); negative for no
+     * limit.
+     */
+    public long queryTimeoutSecs;
+    /**
+     * The DID that owns node access control, which the node enables at
+     * startup without holding the owner's key, or {@code null} for none.
+     * Setting it enables node access control whatever {@link #enableNodeACP}
+     * says. The owner is set only the first time node access control is set
+     * up on the store: a later start naming another keeps the first one.
+     */
+    public String nodeACPOwner;
 
     /** Creates options initialized to the native client's default values. */
     public DefraNodeInitOptions() {
@@ -169,6 +191,7 @@ public class DefraNodeInitOptions {
         this.disableP2P = true;
         this.disableAPI = true;
         this.enableNodeACP = false;
+        this.enableDevelopment = false;
         this.maxTransactionRetries = 0;
         this.storeType = "";
         this.badgerFileSize = 0;
@@ -198,6 +221,8 @@ public class DefraNodeInitOptions {
         this.veraChainID = "";
         this.pincHubs = "";
         this.pincAllowedPeers = "";
+        this.queryTimeoutSecs = 0;
+        this.nodeACPOwner = null;
     }
     
 }

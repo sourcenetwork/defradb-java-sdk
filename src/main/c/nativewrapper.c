@@ -1332,6 +1332,9 @@ static jobject node_new(JNIEnv* env, jobject thiz, jobject options, jlong replic
     opts.in_memory = field_bool(&a, options, cls, "inMemory");
     opts.disable_p2p = field_bool(&a, options, cls, "disableP2P");
     opts.enable_node_acp = field_bool(&a, options, cls, "enableNodeACP");
+    opts.enable_development = field_bool(&a, options, cls, "enableDevelopment");
+    opts.query_timeout_secs = field_long(&a, options, cls, "queryTimeoutSecs");
+    opts.node_acp_owner = field_str(&a, options, cls, "nodeACPOwner");
     opts.max_transaction_retries = field_int(&a, options, cls, "maxTransactionRetries");
 
     opts.store_type = field_str(&a, options, cls, "storeType");
