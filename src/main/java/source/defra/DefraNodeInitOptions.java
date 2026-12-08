@@ -149,6 +149,14 @@ public class DefraNodeInitOptions {
      * set, wins and leaves the keyring alone.
      */
     public DefraPeerKeyring peerKeyring;
+    /**
+     * A radio the node runs P2P over as local links to nearby devices, or
+     * {@code null} for none; it needs P2P. On Android,
+     * {@code source.defra.proximity.DefraProximity} sets it.
+     */
+    public DefraLinkHost linkHost;
+    /** Most local links open at once, 1 to 16; 0 for the default (4). */
+    public int maxLinks;
 
     /** Creates options initialized to the native client's default values. */
     public DefraNodeInitOptions() {

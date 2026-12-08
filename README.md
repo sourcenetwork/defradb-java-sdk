@@ -17,6 +17,7 @@ Read the DefraDB documentation at [docs.source.network](https://docs.source.netw
 - [Use on Android](#use-on-android)
   - [Create an Android Studio project](#create-an-android-studio-project)
 - [Start a node](#start-a-node)
+- [Sync with nearby phones](#sync-with-nearby-phones)
 - [Documentation](#documentation)
 - [Community](#community)
 
@@ -137,6 +138,33 @@ public final class Example {
 ```
 
 `DefraNode` is the main SDK entry point. Its methods return JSON strings for structured DefraDB responses and throw `DefraException` when a native operation fails. Always call `close()` when the node is no longer needed.
+
+## Sync with nearby phones
+
+On Android, `DefraProximity` connects nearby phones running the same app over Bluetooth LE, so their nodes reach each other with no network at all. Install it on the node's options before the node starts; it starts and stops with the node:
+
+```java
+import source.defra.proximity.DefraProximity;
+import source.defra.proximity.DefraProximityOptions;
+
+DefraNodeInitOptions options = new DefraNodeInitOptions();
+options.disableP2P = false;
+DefraProximity proximity = DefraProximity.install(context, options,
+        new DefraProximityOptions()
+                .network("com.example.fieldnotes")
+                .background(DefraProximity.Background.FOREGROUND_SERVICE));
+DefraNode node = new DefraNode(options);
+proximity.setListener((state, detail) -> Log.i("proximity", state + " " + detail));
+```
+
+The node decides which phones get a link, proves who is on the other end, and runs its P2P connection over the link like any other path: replicators, signed pushes, and access control work unchanged, and the node's allowlist (`pincAllowedPeers`) decides who is admitted. Phones see each other only within the same proximity network, by default the app's package name.
+
+- **Permissions.** The AAR's manifest declares what proximity needs. Request `DefraProximity.requiredPermissions()` at runtime (`DefraProximity.missingPermissions(context)` lists those still missing), then call `proximity.refresh()`. Missing permissions, Bluetooth being off, and an unsupported phone are states reported to the listener, never exceptions; proximity starts by itself once the cause is fixed.
+- **Background.** `Background.FOREGROUND_SERVICE` keeps proximity running while the app is in the background, under a `connectedDevice` foreground service with a notification (`DefraProximityOptions.notification`). Without it, proximity runs while the app is open.
+- **Requirements.** Android 10 (API 29) for L2CAP channels; below it proximity reports `UNSUPPORTED`. The SDK itself still runs from API 24.
+- **Diagnostics.** `proximity.links()` lists the open links with the bytes each has moved, and `DefraNode.getPeerDetails` names a peer reached over a link with `"path": "link"`.
+
+Another radio can carry links too: implement `DefraLinkHost` and set it as `DefraNodeInitOptions.linkHost`.
 
 ## Documentation
 

@@ -21,7 +21,7 @@ import java.util.function.LongConsumer;
 
 /**
  * What DefraDB calls back into: pending asynchronous queries, remote signers,
- * replication filters and peer keyrings, each under a numeric handle the
+ * replication filters, peer keyrings and link hosts, each under a numeric handle the
  * native layer passes back. DefraDB calls these methods on its own threads,
  * which must not wait on application code, so anything slow (completing a
  * future, signing) moves to this class's threads first. Replication filters
@@ -43,6 +43,7 @@ final class NativeCallbacks {
     private static final Map<DefraRemoteSigner, Long> SIGNER_HANDLES = new IdentityHashMap<>();
     private static final ConcurrentHashMap<Long, DefraReplicationFilter> FILTERS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, DefraPeerKeyring> KEYRINGS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, DefraLinkHost> LINK_HOSTS = new ConcurrentHashMap<>();
     // Unbounded on purpose: a signer may block (on a user prompt, a remote
     // keystore), and a bounded pool would queue every other signature and
     // query result behind it.
@@ -135,6 +136,17 @@ final class NativeCallbacks {
         KEYRINGS.remove(handle);
     }
 
+    /** A handle for `host`, kept until {@link #releaseLinkHost} after its node closes. */
+    static long linkHost(DefraLinkHost host) {
+        long handle = NEXT.getAndIncrement();
+        LINK_HOSTS.put(handle, host);
+        return handle;
+    }
+
+    static void releaseLinkHost(long handle) {
+        LINK_HOSTS.remove(handle);
+    }
+
     // Called from native code.
 
     static void deliverQuery(long handle, int status, String error, String value) {
@@ -195,6 +207,55 @@ final class NativeCallbacks {
             throw new IllegalStateException("the node's peer keyring was released");
         }
         return keyring.get(name);
+    }
+
+    // The link host's callbacks run on DefraDB's network thread, which never
+    // waits: the host promises to return at once. A host that throws loses
+    // that call only.
+
+    static void linkOpen(long handle, long request, long device) {
+        DefraLinkHost host = LINK_HOSTS.get(handle);
+        if (host != null) {
+            try {
+                host.open(request, device);
+            } catch (Throwable t) {
+                // The node's open request times out by itself.
+            }
+        }
+    }
+
+    static int linkSend(long handle, long link, byte[] bytes) {
+        DefraLinkHost host = LINK_HOSTS.get(handle);
+        if (host == null) {
+            return DefraLinkHost.SEND_GONE;
+        }
+        try {
+            return host.send(link, bytes);
+        } catch (Throwable t) {
+            return DefraLinkHost.SEND_FULL;
+        }
+    }
+
+    static void linkClose(long handle, long link) {
+        DefraLinkHost host = LINK_HOSTS.get(handle);
+        if (host != null) {
+            try {
+                host.close(link);
+            } catch (Throwable t) {
+                // Nothing to report: the link stays until the host closes it.
+            }
+        }
+    }
+
+    static void linkResume(long handle, long link) {
+        DefraLinkHost host = LINK_HOSTS.get(handle);
+        if (host != null) {
+            try {
+                host.resume(link);
+            } catch (Throwable t) {
+                // The node asks again the next time the link is full.
+            }
+        }
     }
 
     /** Stores `key` under `name` in the keyring `handle` names: 0 once stored, 1 on failure. */
