@@ -35,6 +35,9 @@ android {
     sourceSets {
         main {
             jniLibs.srcDirs = ['src/main/jniLibs']
+            // DefraProximity: Android only, so the desktop JARs do not carry it.
+            java.srcDirs += ['src/android/java']
+            manifest.srcFile 'src/android/AndroidManifest.xml'
         }
     }
 

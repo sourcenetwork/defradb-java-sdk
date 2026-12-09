@@ -26,20 +26,21 @@ defradb.rs
 - `libnativewrapper` is compiled by `src/main/c/build.sh` for macOS, Linux, or each supported Android ABI.
 - `libdefradb` is the `ffi` crate's library (`libffi`), built by Cargo from the companion [defradb.rs repository](https://github.com/sourcenetwork/defradb.rs) and renamed when staged.
 - `build-linux.gradle` and `build-macos.gradle` package Java classes, runtime dependencies, and the platform's shared libraries into a JAR.
-- `build-android.gradle` packages Java classes and per-ABI shared libraries into an AAR.
+- `build-android.gradle` packages Java classes and per-ABI shared libraries into an AAR. It also compiles `src/android`: `DefraProximity`, the Bluetooth LE radio, and the manifest declaring its permissions and foreground service, which the desktop JARs leave out.
 
 ## Callbacks
 
-Some calls hand DefraDB a C callback: asynchronous queries, remote signers (`DefraRemoteSigner`), and replication filters (`DefraReplicationFilter`). DefraDB invokes them on its own threads.
+Some calls hand DefraDB a C callback: asynchronous queries, remote signers (`DefraRemoteSigner`), replication filters (`DefraReplicationFilter`), peer keyrings (`DefraPeerKeyring`) and link hosts (`DefraLinkHost`). DefraDB invokes them on its own threads.
 
 - DefraDB receives numeric handles, never Java references. `NativeCallbacks` keeps the registries that map a handle back to its future, signer, or filter.
 - The wrapper attaches a DefraDB thread to the JVM as a daemon on its first callback, and a thread-specific key detaches it as the thread exits. A node's worker threads end when it closes, and Android aborts the process if an attached thread exits.
 - No DefraDB thread waits for Java code. Query results are delivered to a future on an SDK thread. Remote signing uses defradb.rs's asynchronous signer form: the wrapper returns immediately, the Java signer runs on an SDK thread, and its signature is handed back with `defra_remote_sign_complete`.
 - A registered remote signer stays referenced for the life of the process, because nodes keep signing through it after its identity handles are freed.
+- A link host's callbacks run on DefraDB's network thread, which never waits: the host only queues each request for its own threads (`DefraProximity` opens channels on a pool and moves bytes with a reader and a writer thread per channel, its send queue bounded in bytes). The host reports what its radio does through `DefraLinks`, whose calls copy their arguments and return at once.
 
 ## Runtime lifecycle
 
-Constructing `DefraNode` creates an embedded native node and retains its native handle. The node also owns a background dispatcher for subscription and event callbacks. Calling `DefraNode.close()` stops that dispatcher, releases the native node, and releases its replication filter, so applications must close every node they create.
+Constructing `DefraNode` creates an embedded native node and retains its native handle. The node also owns a background dispatcher for subscription and event callbacks. Calling `DefraNode.close()` stops that dispatcher, detaches its link host (which stops the radio first, so nothing it reports reaches a closed node), releases the native node, and releases its replication filter, keyring and link host, so applications must close every node they create.
 
 Native libraries are loaded from the packaged artifact by `NativeLoader`. Linux builds locate the paired shared objects beside one another through an `$ORIGIN` runtime search path; macOS uses `@loader_path` and `.dylib` libraries; Android selects libraries from the device ABI directory in the AAR. `JNI_OnLoad` registers every native method and caches the classes the wrapper builds, so a mismatch between the Java declarations and the wrapper fails at load time.
 

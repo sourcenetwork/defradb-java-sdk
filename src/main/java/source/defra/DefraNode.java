@@ -95,7 +95,7 @@ public class DefraNode {
 
     // Node Lifecycle
     private native DefraResult NodeCloseNative(long nodePtr);
-    private native DefraNewNodeResult NewNodeNative(DefraNodeInitOptions options, long replicationFilterHandle, long peerKeyringHandle);
+    private native DefraNewNodeResult NewNodeNative(DefraNodeInitOptions options, long replicationFilterHandle, long peerKeyringHandle, long linkHostHandle);
     private native DefraResult GetNodeOptionsNative(long nodePtr);
 
     // P2P Methods
@@ -156,6 +156,9 @@ public class DefraNode {
     private long nodePtr;
     private long replicationFilterHandle;
     private long peerKeyringHandle;
+    private long linkHostHandle;
+    private DefraLinkHost linkHost;
+    private DefraLinks links;
 	private static class ActiveSubscription {
 		final String handle;
 		final Consumer<String> callback;
@@ -187,23 +190,43 @@ public class DefraNode {
 		long keyring = options != null && options.peerKeyring != null
 			? NativeCallbacks.keyring(options.peerKeyring)
 			: 0;
+		DefraLinkHost host = options != null ? options.linkHost : null;
+		long hostHandle = host != null ? NativeCallbacks.linkHost(host) : 0;
 		DefraNewNodeResult result;
 		try {
-			result = NewNodeNative(options, filter, keyring);
+			result = NewNodeNative(options, filter, keyring, hostHandle);
 		} catch (RuntimeException | Error e) {
 			NativeCallbacks.releaseFilter(filter);
 			NativeCallbacks.releaseKeyring(keyring);
+			NativeCallbacks.releaseLinkHost(hostHandle);
 			throw e;
 		}
 		if (result.status != 0) {
 			NativeCallbacks.releaseFilter(filter);
 			NativeCallbacks.releaseKeyring(keyring);
+			NativeCallbacks.releaseLinkHost(hostHandle);
 			this.nodePtr = 0;
 			throw new DefraException(result.error);
 		}
 		this.replicationFilterHandle = filter;
 		this.peerKeyringHandle = keyring;
+		this.linkHostHandle = hostHandle;
 		this.nodePtr = result.nodePtr;
+		if (host != null) {
+			this.linkHost = host;
+			this.links = new DefraLinks(this, this.nodePtr);
+			try {
+				host.attach(this.links);
+			} catch (RuntimeException | Error e) {
+				this.links.invalidate();
+				NodeCloseNative(this.nodePtr);
+				NativeCallbacks.releaseFilter(filter);
+				NativeCallbacks.releaseKeyring(keyring);
+				NativeCallbacks.releaseLinkHost(hostHandle);
+				this.nodePtr = 0;
+				throw e;
+			}
+		}
         // Create a dispatcher thread for handling subscription and callback execution
 		this.dispatcherThread = new Thread(() -> {
 			while (dispatcherRunning) {
@@ -236,12 +259,21 @@ public class DefraNode {
 		dispatcherRunning = false;
 		dispatcherThread.interrupt();
 		callbackExecutor.shutdown();
+		if (this.linkHost != null) {
+			// The radio stops first, so nothing it reports reaches a closed node.
+			try {
+				this.linkHost.detach();
+			} finally {
+				this.links.invalidate();
+			}
+		}
         DefraResult result = NodeCloseNative(this.nodePtr);
         if (result.status != 0) {
             throw new DefraException(result.error);
         }
         NativeCallbacks.releaseFilter(this.replicationFilterHandle);
         NativeCallbacks.releaseKeyring(this.peerKeyringHandle);
+        NativeCallbacks.releaseLinkHost(this.linkHostHandle);
     }
 
     // ACP Methods
@@ -2565,4 +2597,4 @@ public class DefraNode {
     public static String profilingStop() throws DefraException {
         return value(ProfilingStopNative());
     }
-}
+}

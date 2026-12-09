@@ -434,6 +434,10 @@ static jmethodID callbacks_sign;
 static jmethodID callbacks_keep;
 static jmethodID callbacks_keyring_get;
 static jmethodID callbacks_keyring_set;
+static jmethodID callbacks_link_open;
+static jmethodID callbacks_link_send;
+static jmethodID callbacks_link_close;
+static jmethodID callbacks_link_resume;
 static pthread_key_t detach_key;
 
 // The destructor of detach_key: runs as a thread the wrapper attached exits.
@@ -629,6 +633,134 @@ static int on_keyring_set(uintptr_t context, const char* name, const uint8_t* ke
     }
     (*env)->PopLocalFrame(env, NULL);
     return status;
+}
+
+//=============================================================================
+// Local links
+//=============================================================================
+
+// The link host's callbacks run on DefraDB's network thread. The Java host
+// returns at once (DefraLinkHost), so the thread never waits on Java; a call
+// that cannot reach Java is lost, as a dropped datagram is.
+
+// A DefraLinkOpenCallback: asks the Java host `context` names to open a
+// channel to `device`.
+static void on_link_open(uintptr_t context, uint64_t request, uint64_t device) {
+    JNIEnv* env = attached_env();
+    if (env == NULL) {
+        return;
+    }
+    (*env)->CallStaticVoidMethod(env, callbacks_class, callbacks_link_open,
+        (jlong)context, (jlong)request, (jlong)device);
+    clear_exception(env);
+}
+
+// A DefraLinkSendCallback: hands `len` bytes for `link` to the Java host. A
+// copy Java cannot make drops them, as a full queue does.
+static int on_link_send(uintptr_t context, uint64_t link, const uint8_t* bytes, uintptr_t len) {
+    JNIEnv* env = attached_env();
+    if (env == NULL) {
+        return DEFRA_LINK_SEND_FULL;
+    }
+    jbyteArray array = (*env)->NewByteArray(env, (jsize)len);
+    if (array == NULL) {
+        clear_exception(env);
+        return DEFRA_LINK_SEND_FULL;
+    }
+    (*env)->SetByteArrayRegion(env, array, 0, (jsize)len, (const jbyte*)bytes);
+    int status = (int)(*env)->CallStaticIntMethod(env, callbacks_class, callbacks_link_send,
+        (jlong)context, (jlong)link, array);
+    if (clear_exception(env)) {
+        status = DEFRA_LINK_SEND_FULL;
+    }
+    (*env)->DeleteLocalRef(env, array);
+    return status;
+}
+
+// A DefraLinkCloseCallback: asks the Java host to close `link`.
+static void on_link_close(uintptr_t context, uint64_t link) {
+    JNIEnv* env = attached_env();
+    if (env == NULL) {
+        return;
+    }
+    (*env)->CallStaticVoidMethod(env, callbacks_class, callbacks_link_close, (jlong)context, (jlong)link);
+    clear_exception(env);
+}
+
+// A DefraLinkResumeCallback: tells the Java host the node has room for `link` again.
+static void on_link_resume(uintptr_t context, uint64_t link) {
+    JNIEnv* env = attached_env();
+    if (env == NULL) {
+        return;
+    }
+    (*env)->CallStaticVoidMethod(env, callbacks_class, callbacks_link_resume, (jlong)context, (jlong)link);
+    clear_exception(env);
+}
+
+// DefraLinks.LinkDiscoveredNative.
+static jint link_discovered(JNIEnv* env, jclass cls, jlong node, jlong device, jstring peer_id) {
+    UNUSED(cls);
+    ARGS;
+    const char* peer = str(&a, peer_id);
+    if (abandoned(&a)) return 0;
+    jint taken = (jint)defra_link_discovered(H(node), (uint64_t)device, peer);
+    args_free(&a);
+    return taken;
+}
+
+// DefraLinks.LinkLostNative.
+static jint link_lost(JNIEnv* env, jclass cls, jlong node, jlong device) {
+    UNUSED(env);
+    UNUSED(cls);
+    return (jint)defra_link_lost(H(node), (uint64_t)device);
+}
+
+// DefraLinks.LinkOpenedNative.
+static jlong link_opened(JNIEnv* env, jclass cls, jlong node, jlong request, jlong device, jboolean inbound) {
+    UNUSED(env);
+    UNUSED(cls);
+    return (jlong)defra_link_opened(H(node), (uint64_t)request, (uint64_t)device, B(inbound));
+}
+
+// DefraLinks.LinkOpenFailedNative.
+static jint link_open_failed(JNIEnv* env, jclass cls, jlong node, jlong request) {
+    UNUSED(env);
+    UNUSED(cls);
+    return (jint)defra_link_open_failed(H(node), (uint64_t)request);
+}
+
+// The bytes one DefraLinks.received call copies through the stack; a larger
+// read is copied through the heap.
+#define LINK_STACK_BYTES 4096
+
+// DefraLinks.LinkReceivedNative: copies the range out of the Java array,
+// which DefraDB copies again before it returns.
+static jint link_received(JNIEnv* env, jclass cls, jlong node, jlong link, jbyteArray bytes, jint offset, jint length) {
+    UNUSED(cls);
+    if (bytes == NULL) {
+        throw_null(env, "received bytes must not be null");
+        return DEFRA_LINK_RECEIVED_UNKNOWN;
+    }
+    uint8_t stack[LINK_STACK_BYTES];
+    uint8_t* buffer = length <= LINK_STACK_BYTES ? stack : malloc((size_t)length);
+    if (buffer == NULL) {
+        return DEFRA_LINK_RECEIVED_FULL;
+    }
+    (*env)->GetByteArrayRegion(env, bytes, offset, length, (jbyte*)buffer);
+    jint status = (*env)->ExceptionCheck(env)
+        ? DEFRA_LINK_RECEIVED_UNKNOWN
+        : (jint)defra_link_received(H(node), (uint64_t)link, buffer, (uintptr_t)length);
+    if (buffer != stack) {
+        free(buffer);
+    }
+    return status;
+}
+
+// DefraLinks.LinkClosedNative.
+static void link_closed(JNIEnv* env, jclass cls, jlong node, jlong link) {
+    UNUSED(env);
+    UNUSED(cls);
+    defra_link_closed(H(node), (uint64_t)link);
 }
 
 // NativeCallbacks.CompleteSignNative: reports a signature Java finished.
@@ -1172,7 +1304,7 @@ static jobject view_refresh(JNIEnv* env, jobject thiz, jlong target, jobject opt
 // Nodes
 //=============================================================================
 
-static jobject node_new(JNIEnv* env, jobject thiz, jobject options, jlong replication_filter, jlong peer_keyring) {
+static jobject node_new(JNIEnv* env, jobject thiz, jobject options, jlong replication_filter, jlong peer_keyring, jlong link_host) {
     UNUSED(thiz);
     if (options == NULL) {
         throw_null(env, "node init options must not be null");
@@ -1200,6 +1332,9 @@ static jobject node_new(JNIEnv* env, jobject thiz, jobject options, jlong replic
     opts.in_memory = field_bool(&a, options, cls, "inMemory");
     opts.disable_p2p = field_bool(&a, options, cls, "disableP2P");
     opts.enable_node_acp = field_bool(&a, options, cls, "enableNodeACP");
+    opts.enable_development = field_bool(&a, options, cls, "enableDevelopment");
+    opts.query_timeout_secs = field_long(&a, options, cls, "queryTimeoutSecs");
+    opts.node_acp_owner = field_str(&a, options, cls, "nodeACPOwner");
     opts.max_transaction_retries = field_int(&a, options, cls, "maxTransactionRetries");
 
     opts.store_type = field_str(&a, options, cls, "storeType");
@@ -1257,6 +1392,14 @@ static jobject node_new(JNIEnv* env, jobject thiz, jobject options, jlong replic
         opts.peer_keyring_set = on_keyring_set;
         opts.peer_keyring_context = H(peer_keyring);
     }
+    if (link_host != 0) {
+        opts.link_host_open = on_link_open;
+        opts.link_host_send = on_link_send;
+        opts.link_host_close = on_link_close;
+        opts.link_host_resume = on_link_resume;
+        opts.link_host_context = H(link_host);
+    }
+    opts.max_links = field_int(&a, options, cls, "maxLinks");
     (*env)->DeleteLocalRef(env, cls);
 
     if (abandoned(&a)) return NULL;
@@ -1749,7 +1892,7 @@ static const JNINativeMethod node_natives[] = {
     M("IdentityNewNative", "(" S ")Lsource/defra/DefraIdentityResult;", identity_new),
     M("NewIdentityFromPrivateKeyNative", "(" S ")Lsource/defra/DefraIdentityResult;", identity_new_from_private_key),
     M("NodeCloseNative", "(J)" R, node_close),
-    M("NewNodeNative", "(Lsource/defra/DefraNodeInitOptions;JJ)Lsource/defra/DefraNewNodeResult;", node_new),
+    M("NewNodeNative", "(Lsource/defra/DefraNodeInitOptions;JJJ)Lsource/defra/DefraNewNodeResult;", node_new),
     M("GetNodeOptionsNative", "(J)" R, node_options),
     M("AddP2PCollectionNative", "(J" S "J)" R, p2p_collection_add),
     M("DeleteP2PCollectionNative", "(J" S "J)" R, p2p_collection_delete),
@@ -1789,6 +1932,15 @@ static const JNINativeMethod node_natives[] = {
 
 static const JNINativeMethod callbacks_natives[] = {
     M("CompleteSignNative", "(JI[B)I", sign_complete),
+};
+
+static const JNINativeMethod links_natives[] = {
+    M("LinkDiscoveredNative", "(JJ" S ")I", link_discovered),
+    M("LinkLostNative", "(JJ)I", link_lost),
+    M("LinkOpenedNative", "(JJJZ)J", link_opened),
+    M("LinkOpenFailedNative", "(JJ)I", link_open_failed),
+    M("LinkReceivedNative", "(JJ[BII)I", link_received),
+    M("LinkClosedNative", "(JJ)V", link_closed),
 };
 
 static const JNINativeMethod transaction_natives[] = {
@@ -1857,8 +2009,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     callbacks_keep = (*env)->GetStaticMethodID(env, callbacks_class, "keep", "(J" S S S S ")Z");
     callbacks_keyring_get = (*env)->GetStaticMethodID(env, callbacks_class, "keyringGet", "(J" S ")[B");
     callbacks_keyring_set = (*env)->GetStaticMethodID(env, callbacks_class, "keyringSet", "(J" S "[B)I");
+    callbacks_link_open = (*env)->GetStaticMethodID(env, callbacks_class, "linkOpen", "(JJJ)V");
+    callbacks_link_send = (*env)->GetStaticMethodID(env, callbacks_class, "linkSend", "(JJ[B)I");
+    callbacks_link_close = (*env)->GetStaticMethodID(env, callbacks_class, "linkClose", "(JJ)V");
+    callbacks_link_resume = (*env)->GetStaticMethodID(env, callbacks_class, "linkResume", "(JJ)V");
     if (callbacks_class == NULL || callbacks_deliver_query == NULL || callbacks_sign == NULL || callbacks_keep == NULL
-        || callbacks_keyring_get == NULL || callbacks_keyring_set == NULL) {
+        || callbacks_keyring_get == NULL || callbacks_keyring_set == NULL || callbacks_link_open == NULL
+        || callbacks_link_send == NULL || callbacks_link_close == NULL || callbacks_link_resume == NULL) {
         return JNI_ERR;
     }
     if (resolve(env, "source/defra/DefraResult", "(I" S S ")V", &result_class, &result_ctor) != 0
@@ -1878,7 +2035,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     if (register_natives(env, "source/defra/DefraNode", node_natives, COUNT(node_natives)) != 0
         || register_natives(env, "source/defra/DefraTransaction", transaction_natives, COUNT(transaction_natives)) != 0
         || register_natives(env, "source/defra/DefraCollection", collection_natives, COUNT(collection_natives)) != 0
-        || register_natives(env, "source/defra/NativeCallbacks", callbacks_natives, COUNT(callbacks_natives)) != 0) {
+        || register_natives(env, "source/defra/NativeCallbacks", callbacks_natives, COUNT(callbacks_natives)) != 0
+        || register_natives(env, "source/defra/DefraLinks", links_natives, COUNT(links_natives)) != 0) {
         return JNI_ERR;
     }
     return JNI_VERSION_1_6;

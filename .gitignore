@@ -7,3 +7,4 @@ src/main/macosLibs/
 test-out/
 __pycache__/
 android-studio-wizard/config.ini
+android-studio-wizard/DefraApp/

@@ -115,6 +115,7 @@ public class DefraApiTest {
     public static void main(String[] args) throws Exception {
         DefraNodeInitOptions options = new DefraNodeInitOptions();
         options.inMemory = true;
+        options.enableDevelopment = true;
         DefraNode node = (DefraNode) ok("new DefraNode", () -> new DefraNode(options));
         if (node == null) {
             report();
@@ -599,11 +600,45 @@ public class DefraApiTest {
         refuses("profilingStart", "profiling", () -> DefraNode.profilingStart(new File(System.getProperty("java.io.tmpdir"), "trace.json").getPath()));
         refuses("profilingStop", "profiling", DefraNode::profilingStop);
 
+        // Out of development mode, the development-only calls are refused.
+        DefraNodeInitOptions plainOptions = new DefraNodeInitOptions();
+        plainOptions.inMemory = true;
+        DefraNode plainNode = (DefraNode) ok("new DefraNode out of development mode", () -> new DefraNode(plainOptions));
+        if (plainNode != null) {
+            refuses("printDump out of development mode", "development mode", () -> { plainNode.printDump(); return null; });
+            refuses("basicExport out of development mode", "development mode", () -> {
+                plainNode.basicExport(new File(System.getProperty("java.io.tmpdir"), "plain.json").getPath());
+                return null;
+            });
+            ok("close plain node", () -> { plainNode.close(); return null; });
+        }
+
+        // A node whose node access control is owned by a DID it holds no key for.
+        DefraNodeInitOptions ownedOptions = new DefraNodeInitOptions();
+        ownedOptions.inMemory = true;
+        ownedOptions.nodeACPOwner = ownerDID;
+        DefraNode ownedNode = (DefraNode) ok("new DefraNode with a NAC owner", () -> new DefraNode(ownedOptions));
+        if (ownedNode != null) {
+            String status = (String) ok("ACPGetNACStatus with a NAC owner", () -> ownedNode.ACPGetNACStatus(owner));
+            check("a NAC owner enables NAC", status != null && status.contains("enabled"), String.valueOf(status));
+            ok("close NAC owner node", () -> { ownedNode.close(); return null; });
+        }
+
+        // A node with no query time limit.
+        DefraNodeInitOptions untimedOptions = new DefraNodeInitOptions();
+        untimedOptions.inMemory = true;
+        untimedOptions.queryTimeoutSecs = -1;
+        DefraNode untimedNode = (DefraNode) ok("new DefraNode with no query timeout", () -> new DefraNode(untimedOptions));
+        if (untimedNode != null) {
+            ok("close untimed node", () -> { untimedNode.close(); return null; });
+        }
+
         // Node access control purge.
         DefraNodeInitOptions nacOptions = new DefraNodeInitOptions();
         nacOptions.inMemory = true;
         nacOptions.enableNodeACP = true;
         nacOptions.identity = owner;
+        nacOptions.enableDevelopment = true;
         DefraNode nacNode = (DefraNode) ok("new DefraNode with NAC for purge", () -> new DefraNode(nacOptions));
         if (nacNode != null) {
             ok("ACPPurgeNAC", () -> nacNode.ACPPurgeNAC(owner));
