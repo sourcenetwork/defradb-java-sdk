@@ -11,6 +11,8 @@
 package source.defra.proximity;
 
 import android.Manifest;
+import android.app.Activity;
+import android.app.Application;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.content.BroadcastReceiver;
@@ -18,37 +20,31 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
-import android.net.ConnectivityManager;
-import android.net.LinkProperties;
-import android.net.Network;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 
 import source.defra.DefraException;
-import source.defra.DefraLinks;
+import source.defra.DefraLinkEvents;
+import source.defra.DefraLinkHost;
 import source.defra.DefraNode;
-import source.defra.DefraNodeInitOptions;
 
 /**
  * Connects nearby phones running the same app over Bluetooth LE, so their
- * nodes sync with no network at all. One call before the node starts:
+ * nodes sync with no network at all. Give its link host to the node:
  *
  * <pre>{@code
+ * DefraProximity proximity = new DefraProximity(context);
  * DefraNodeInitOptions options = new DefraNodeInitOptions();
  * options.disableP2P = false;
- * DefraProximity proximity = DefraProximity.install(context, options,
- *         new DefraProximityOptions()
- *                 .network("com.example.fieldnotes")
- *                 .background(DefraProximity.Background.FOREGROUND_SERVICE));
+ * options.linkHost = proximity.linkHost();
  * DefraNode node = new DefraNode(options);   // proximity starts with the node
  * proximity.setListener((state, detail) -> { ... });
  * ...
@@ -62,10 +58,10 @@ import source.defra.DefraNodeInitOptions;
  *
  * <p>Missing permissions, Bluetooth being off, and an unsupported phone are
  * states, never exceptions: proximity reports them through its
- * {@link Listener} and starts by itself once the cause is fixed. Call
- * {@link #refresh} after the user grants permissions to start at once.
- * Proximity needs Android 10 (API 29) for L2CAP channels and reports
- * {@link State#UNSUPPORTED} below it.</p>
+ * {@link Listener} and starts by itself once the cause is fixed, at the
+ * latest when the app comes back to the screen. Proximity needs Android 10
+ * (API 29) for L2CAP channels and reports {@link State#UNSUPPORTED} below
+ * it.</p>
  */
 public final class DefraProximity {
 
@@ -85,14 +81,6 @@ public final class DefraProximity {
         FAILED,
     }
 
-    /** Whether proximity keeps running in the background. */
-    public enum Background {
-        /** Only while the app runs in the foreground. */
-        NONE,
-        /** For as long as the node is open, under a foreground service and its notification. */
-        FOREGROUND_SERVICE,
-    }
-
     /** Hears every state change, on the main thread. */
     public interface Listener {
         /**
@@ -104,9 +92,9 @@ public final class DefraProximity {
         void onStateChanged(State state, String detail);
     }
 
-    /** One open link, for a diagnostics screen. */
-    public static final class Link {
-        /** The node's ID for the link. */
+    /** What one open link looked like when asked, for a diagnostics screen. */
+    public static final class LinkInfo {
+        /** The radio's handle for the link. */
         public final long id;
         /** The nearby device's Bluetooth address, which Android may rotate. */
         public final String address;
@@ -121,7 +109,7 @@ public final class DefraProximity {
         /** Bytes sent over the link. */
         public final long bytesOut;
 
-        Link(long id, String address, String peerID, boolean inbound, long openedAtMs, long bytesIn, long bytesOut) {
+        LinkInfo(long id, String address, String peerID, boolean inbound, long openedAtMs, long bytesIn, long bytesOut) {
             this.id = id;
             this.address = address;
             this.peerID = peerID;
@@ -136,19 +124,29 @@ public final class DefraProximity {
     private final DefraProximityOptions options;
     private final BleRadio radio;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService network = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "defra-proximity-network");
-        thread.setDaemon(true);
-        return thread;
-    });
     private volatile State state = State.STOPPED;
     private volatile String detail;
     private volatile Listener listener;
-    private volatile DefraNode node;
     private BroadcastReceiver bluetoothState;
-    private ConnectivityManager.NetworkCallback networkCallback;
+    private Application.ActivityLifecycleCallbacks resumed;
 
-    private DefraProximity(Context context, DefraProximityOptions options) {
+    /**
+     * Proximity in the app's own network (its package name), running while
+     * the app is open.
+     *
+     * @param context any context of the app
+     */
+    public DefraProximity(Context context) {
+        this(context, new DefraProximityOptions());
+    }
+
+    /**
+     * Proximity as {@code options} say.
+     *
+     * @param context any context of the app
+     * @param options how proximity runs
+     */
+    public DefraProximity(Context context, DefraProximityOptions options) {
         this.context = context.getApplicationContext();
         this.options = options;
         String name = options.network == null || options.network.isEmpty()
@@ -156,8 +154,8 @@ public final class DefraProximity {
                 : options.network;
         this.radio = new BleRadio(this.context, name, new BleRadio.Sink() {
             @Override
-            public void attached(DefraLinks links) {
-                DefraProximity.this.attached(links.node());
+            public void attached(DefraLinkEvents links) {
+                DefraProximity.this.attached();
             }
 
             @Override
@@ -173,32 +171,21 @@ public final class DefraProximity {
     }
 
     /**
-     * Sets {@code node} up to run over Bluetooth LE to nearby phones: the node
-     * constructed with these options starts proximity, and closing it stops
-     * proximity. P2P must be enabled in {@code node}.
+     * The link host to set as {@code DefraNodeInitOptions.linkHost}: the node
+     * constructed with it starts proximity, and closing that node stops it.
+     * The node needs P2P.
      *
-     * @param context any context of the app
-     * @param node the options the node will be constructed with
-     * @param options how proximity runs
-     * @return the proximity of that node
+     * @return the link host
      */
-    public static DefraProximity install(Context context, DefraNodeInitOptions node, DefraProximityOptions options) {
-        DefraProximity proximity = new DefraProximity(context, options == null ? new DefraProximityOptions() : options);
-        node.linkHost = proximity.radio;
-        if (proximity.options.maxLinks != 0) {
-            node.maxLinks = proximity.options.maxLinks;
-        }
-        return proximity;
+    public DefraLinkHost linkHost() {
+        return radio;
     }
 
     /**
-     * The runtime permissions proximity needs on this Android release, to
-     * request with {@code ActivityResultContracts.RequestMultiplePermissions}
-     * or {@code Activity.requestPermissions}. The SDK's manifest declares them.
-     *
-     * @return the permissions
+     * The runtime permissions proximity needs on this Android release. The
+     * SDK's manifest declares them.
      */
-    public static String[] requiredPermissions() {
+    static String[] requiredPermissions() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             return new String[] {
                 Manifest.permission.BLUETOOTH_SCAN,
@@ -211,7 +198,21 @@ public final class DefraProximity {
     }
 
     /**
-     * The permissions in {@link #requiredPermissions} not granted yet.
+     * Asks the user for the permissions proximity still needs, if any.
+     * Proximity starts by itself once they are granted.
+     *
+     * @param activity the activity to ask from
+     * @param requestCode passed back to its {@code onRequestPermissionsResult}
+     */
+    public static void requestPermissions(Activity activity, int requestCode) {
+        String[] missing = missingPermissions(activity);
+        if (missing.length > 0) {
+            activity.requestPermissions(missing, requestCode);
+        }
+    }
+
+    /**
+     * The runtime permissions proximity needs and is not granted yet.
      *
      * @param context any context of the app
      * @return the permissions still to request, empty when none
@@ -258,17 +259,12 @@ public final class DefraProximity {
         }
     }
 
-    /** Tries to start at once, as after the user grants a permission or turns Bluetooth on. */
-    public void refresh() {
-        radio.refresh();
-    }
-
     /**
      * The open links.
      *
      * @return a snapshot of each open link
      */
-    public List<Link> links() {
+    public List<LinkInfo> links() {
         return radio.links();
     }
 
@@ -307,8 +303,7 @@ public final class DefraProximity {
         }
     }
 
-    private void attached(DefraNode node) {
-        this.node = node;
+    private void attached() {
         bluetoothState = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
@@ -322,10 +317,13 @@ public final class DefraProximity {
             }
         };
         context.registerReceiver(bluetoothState, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
-        if (options.watchNetwork) {
-            watchNetwork();
+        // An app comes back to the screen after the user granted a
+        // permission or turned Bluetooth on in settings: start at once.
+        if (context instanceof Application) {
+            resumed = new Resumed();
+            ((Application) context).registerActivityLifecycleCallbacks(resumed);
         }
-        if (options.background == Background.FOREGROUND_SERVICE) {
+        if (options.foregroundService) {
             try {
                 ProximityService.start(context, options);
             } catch (RuntimeException e) {
@@ -341,66 +339,47 @@ public final class DefraProximity {
             context.unregisterReceiver(bluetoothState);
             bluetoothState = null;
         }
-        if (networkCallback != null) {
-            ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
-            try {
-                connectivity.unregisterNetworkCallback(networkCallback);
-            } catch (RuntimeException e) {
-                // Already unregistered.
-            }
-            networkCallback = null;
+        if (resumed != null) {
+            ((Application) context).unregisterActivityLifecycleCallbacks(resumed);
+            resumed = null;
         }
-        if (options.background == Background.FOREGROUND_SERVICE) {
+        if (options.foregroundService) {
             ProximityService.stop(context);
         }
-        network.shutdownNow();
-        node = null;
         report(State.STOPPED, null);
     }
 
-    private void watchNetwork() {
-        ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
-        if (connectivity == null
-                || context.checkSelfPermission(Manifest.permission.ACCESS_NETWORK_STATE)
-                        != PackageManager.PERMISSION_GRANTED) {
-            return;
+    /** Starts the radio when any of the app's activities resumes, if it can. */
+    private final class Resumed implements Application.ActivityLifecycleCallbacks {
+        @Override
+        public void onActivityResumed(Activity activity) {
+            if (state != State.RUNNING) {
+                radio.refresh();
+            }
         }
-        networkCallback = new ConnectivityManager.NetworkCallback() {
-            @Override
-            public void onAvailable(Network network) {
-                changed();
-            }
 
-            @Override
-            public void onLost(Network network) {
-                changed();
-            }
-
-            @Override
-            public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
-                changed();
-            }
-        };
-        connectivity.registerDefaultNetworkCallback(networkCallback);
-    }
-
-    // On Android's connectivity thread; the node is told on a thread of
-    // proximity's own.
-    private void changed() {
-        DefraNode node = this.node;
-        if (node == null) {
-            return;
+        @Override
+        public void onActivityCreated(Activity activity, Bundle saved) {
         }
-        try {
-            network.execute(() -> {
-                try {
-                    node.notifyNetworkChange(null);
-                } catch (DefraException | RuntimeException e) {
-                    // The node is closing, or has no P2P.
-                }
-            });
-        } catch (RuntimeException e) {
-            // Detached.
+
+        @Override
+        public void onActivityStarted(Activity activity) {
+        }
+
+        @Override
+        public void onActivityPaused(Activity activity) {
+        }
+
+        @Override
+        public void onActivityStopped(Activity activity) {
+        }
+
+        @Override
+        public void onActivitySaveInstanceState(Activity activity, Bundle state) {
+        }
+
+        @Override
+        public void onActivityDestroyed(Activity activity) {
         }
     }
 

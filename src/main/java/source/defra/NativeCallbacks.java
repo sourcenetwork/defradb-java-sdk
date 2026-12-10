@@ -224,15 +224,15 @@ final class NativeCallbacks {
         }
     }
 
-    static int linkSend(long handle, long link, byte[] bytes) {
+    static boolean linkSend(long handle, long link, byte[] bytes) {
         DefraLinkHost host = LINK_HOSTS.get(handle);
         if (host == null) {
-            return DefraLinkHost.SEND_GONE;
+            return false;
         }
         try {
             return host.send(link, bytes);
         } catch (Throwable t) {
-            return DefraLinkHost.SEND_FULL;
+            return false;
         }
     }
 

@@ -22,7 +22,7 @@ import android.os.IBinder;
 
 /**
  * The foreground service that keeps proximity running while the app is in
- * the background ({@link DefraProximity.Background#FOREGROUND_SERVICE}). It
+ * the background ({@link DefraProximityOptions#foregroundService}). It
  * runs nothing itself: its notification keeps the process, and so the
  * node's radio threads, alive. Declared in the SDK's manifest with the
  * {@code connectedDevice} type Android 14 requires.

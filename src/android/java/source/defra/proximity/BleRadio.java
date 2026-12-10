@@ -42,7 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import source.defra.DefraLinkHost;
-import source.defra.DefraLinks;
+import source.defra.DefraLinkEvents;
 
 /**
  * The Bluetooth LE radio behind {@link DefraProximity}: it advertises this
@@ -60,7 +60,7 @@ final class BleRadio implements DefraLinkHost {
 
     /** Where the radio reports its state. */
     interface Sink {
-        void attached(DefraLinks links);
+        void attached(DefraLinkEvents events);
 
         void state(DefraProximity.State state, String detail);
 
@@ -76,8 +76,6 @@ final class BleRadio implements DefraLinkHost {
     // opportunistic one, which finds nothing on its own.
     private static final long SCAN_RESTART_MS = 25 * 60_000L;
     private static final int TOKEN_CACHE = 256;
-    // How long bytes for a link not registered yet are held.
-    private static final long EARLY_MS = 10_000;
 
     private final Context context;
     private final BluetoothManager manager;
@@ -91,18 +89,15 @@ final class BleRadio implements DefraLinkHost {
     private final ExecutorService opens = Executors.newCachedThreadPool(named("defra-ble-open"));
 
     private final AtomicLong nextHandle = new AtomicLong(1);
+    // Each link's handle, never used twice.
+    private final AtomicLong nextLink = new AtomicLong(1);
     private final ConcurrentHashMap<String, Device> byAddress = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Device> byHandle = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ProximityIds.Info> tokens = new ConcurrentHashMap<>();
     private final Set<String> reading = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<Long, BleChannel> channels = new ConcurrentHashMap<>();
-    private final Set<Long> closing = ConcurrentHashMap.newKeySet();
-    // Bytes the node sent to a link before it was registered: the node sends
-    // its hello as soon as DefraLinks.opened names the link, which can be
-    // before opened returns here. Guarded by itself.
-    private final java.util.HashMap<Long, Early> early = new java.util.HashMap<>();
 
-    private volatile DefraLinks links;
+    private volatile DefraLinkEvents links;
     private volatile String peerID;
     private volatile boolean running;
     private BluetoothServerSocket server;
@@ -145,7 +140,7 @@ final class BleRadio implements DefraLinkHost {
     // DefraLinkHost: attach and detach run on the application's thread.
 
     @Override
-    public void attach(DefraLinks links) {
+    public void attach(DefraLinkEvents links) {
         this.links = links;
         this.peerID = DefraProximity.peerID(links.node());
         sink.attached(links);
@@ -178,41 +173,15 @@ final class BleRadio implements DefraLinkHost {
     }
 
     @Override
-    public int send(long link, byte[] bytes) {
+    public boolean send(long link, byte[] bytes) {
         BleChannel channel = channels.get(link);
-        if (channel != null) {
-            return channel.send(bytes);
-        }
-        synchronized (early) {
-            channel = channels.get(link);
-            if (channel != null) {
-                return channel.send(bytes);
-            }
-            // Not registered yet: held until it is. A link that is gone
-            // instead is dropped from here by close or the sweep.
-            Early held = early.get(link);
-            if (held == null) {
-                held = new Early(System.currentTimeMillis());
-                early.put(link, held);
-            }
-            if (held.size + bytes.length > BleChannel.MAX_QUEUED_BYTES) {
-                return SEND_FULL;
-            }
-            held.bytes.add(bytes);
-            held.size += bytes.length;
-            return SEND_QUEUED;
-        }
+        return channel != null && channel.send(bytes);
     }
 
     @Override
     public void close(long link) {
-        synchronized (early) {
-            early.remove(link);
-        }
-        closing.add(link);
         BleChannel channel = channels.get(link);
         if (channel != null) {
-            closing.remove(link);
             channel.close();
         }
     }
@@ -244,10 +213,10 @@ final class BleRadio implements DefraLinkHost {
     }
 
     /** The open links, for a diagnostics screen. */
-    List<DefraProximity.Link> links() {
-        List<DefraProximity.Link> list = new ArrayList<>();
+    List<DefraProximity.LinkInfo> links() {
+        List<DefraProximity.LinkInfo> list = new ArrayList<>();
         for (BleChannel channel : channels.values()) {
-            list.add(new DefraProximity.Link(channel.link, channel.address, channel.peerID, channel.inbound,
+            list.add(new DefraProximity.LinkInfo(channel.link, channel.address, channel.peerID, channel.inbound,
                     channel.openedAtMs, channel.bytesIn(), channel.bytesOut()));
         }
         return Collections.unmodifiableList(list);
@@ -309,7 +278,7 @@ final class BleRadio implements DefraLinkHost {
         for (BleChannel channel : channels.values()) {
             channel.close();
         }
-        DefraLinks links = this.links;
+        DefraLinkEvents links = this.links;
         for (Device device : byHandle.values()) {
             if (links != null && device.reported != 0) {
                 links.lost(device.handle);
@@ -354,10 +323,7 @@ final class BleRadio implements DefraLinkHost {
             sink.state(DefraProximity.State.FAILED, e.toString());
             return;
         }
-        synchronized (early) {
-            early.values().removeIf(held -> now - held.since > EARLY_MS);
-        }
-        DefraLinks links = this.links;
+        DefraLinkEvents links = this.links;
         for (Device device : byHandle.values()) {
             if (now - device.lastSeen > LOST_AFTER_MS) {
                 byHandle.remove(device.handle);
@@ -420,21 +386,18 @@ final class BleRadio implements DefraLinkHost {
     }
 
     private void report(Device device, long now) {
-        DefraLinks links = this.links;
+        DefraLinkEvents links = this.links;
         if (links == null || device.info.peerID.equals(peerID) || now - device.reported < REPORT_EVERY_MS) {
             return;
         }
-        if (links.discovered(device.handle, device.info.peerID)) {
-            device.reported = now;
-        } else {
-            Log.w(TAG, "the node did not take the sighting of " + device.info.peerID);
-        }
+        links.discovered(device.handle, device.info.peerID);
+        device.reported = now;
     }
 
     // Off the event thread.
 
     private void connect(long request, long handle) {
-        DefraLinks links = this.links;
+        DefraLinkEvents links = this.links;
         Device device = byHandle.get(handle);
         if (links == null) {
             return;
@@ -452,19 +415,27 @@ final class BleRadio implements DefraLinkHost {
             closeQuietly(socket);
             // What was read of the device may be stale (its app restarted on
             // a new PSM): forget it, so the next sighting reads it again.
-            // Lost first, so the node does not ask for it again at once.
-            forget(device);
-            links.openFailed(request);
+            // Lost first, so the node does not ask for it again at once. On
+            // the events thread, which makes every other report of this
+            // device: the node takes one device's reports one at a time.
+            try {
+                events.execute(() -> {
+                    forget(device);
+                    links.openFailed(request);
+                });
+            } catch (RuntimeException detached) {
+                links.openFailed(request);
+            }
             return;
         }
-        long link = links.opened(request, handle, false);
-        if (link == 0) {
+        BleChannel channel = register(socket, device.info.peerID, false);
+        if (!links.opened(request, channel.link)) {
             Log.i(TAG, "the node refused the channel to " + device.info.peerID);
-            closeQuietly(socket);
+            discard(channel);
             return;
         }
-        Log.i(TAG, "link " + link + " out to " + device.info.peerID);
-        register(link, socket, device.info.peerID, false);
+        Log.i(TAG, "link " + channel.link + " out to " + device.info.peerID);
+        channel.start();
     }
 
     // Runs until `server` closes, which stop does.
@@ -476,41 +447,42 @@ final class BleRadio implements DefraLinkHost {
             } catch (IOException e) {
                 return;
             }
-            DefraLinks links = this.links;
+            DefraLinkEvents links = this.links;
             Device device = deviceFor(socket.getRemoteDevice());
-            long link = links == null ? 0 : links.opened(0, device.handle, true);
-            if (link == 0) {
-                Log.i(TAG, "the node refused an inbound channel from " + device.device.getAddress());
+            if (links == null) {
                 closeQuietly(socket);
                 continue;
             }
-            Log.i(TAG, "link " + link + " in from " + device.device.getAddress());
-            register(link, socket, device.info == null ? null : device.info.peerID, true);
+            BleChannel channel = register(socket, device.info == null ? null : device.info.peerID, true);
+            if (!links.accepted(device.handle, channel.link)) {
+                Log.i(TAG, "the node refused an inbound channel from " + device.device.getAddress());
+                discard(channel);
+                continue;
+            }
+            Log.i(TAG, "link " + channel.link + " in from " + device.device.getAddress());
+            channel.start();
         }
     }
 
-    private void register(long link, BluetoothSocket socket, String peer, boolean inbound) {
+    // A channel under a new handle, taking sends before the node hears of it:
+    // the node sends its hello the moment it does.
+    private BleChannel register(BluetoothSocket socket, String peer, boolean inbound) {
+        long link = nextLink.getAndIncrement();
         BleChannel[] self = new BleChannel[1];
         BleChannel channel = new BleChannel(link, socket, peer, inbound, links, () -> {
             channels.remove(link, self[0]);
             Log.i(TAG, "link " + link + " closed");
         });
         self[0] = channel;
-        Early held;
-        synchronized (early) {
-            channels.put(link, channel);
-            held = early.remove(link);
-        }
-        if (held != null) {
-            for (byte[] bytes : held.bytes) {
-                channel.send(bytes);
-            }
-        }
-        // A close the node asked for before the channel was registered.
-        if (closing.remove(link)) {
-            channel.close();
-        }
-        channel.start();
+        channels.put(link, channel);
+        return channel;
+    }
+
+    // A channel the node refused: it was never started, so closing it reports
+    // nothing.
+    private void discard(BleChannel channel) {
+        channels.remove(channel.link, channel);
+        channel.close();
     }
 
     private void forget(Device device) {
@@ -520,7 +492,7 @@ final class BleRadio implements DefraLinkHost {
         if (info != null) {
             tokens.values().removeIf(known -> known == info);
         }
-        DefraLinks links = this.links;
+        DefraLinkEvents links = this.links;
         if (links != null && device.reported != 0) {
             links.lost(device.handle);
         }
@@ -558,17 +530,6 @@ final class BleRadio implements DefraLinkHost {
             thread.setDaemon(true);
             return thread;
         };
-    }
-
-    /** Bytes held for a link not registered yet. */
-    private static final class Early {
-        final long since;
-        final List<byte[]> bytes = new ArrayList<>();
-        long size;
-
-        Early(long since) {
-            this.since = since;
-        }
     }
 
     /** A nearby device, under the token the node knows it by. */

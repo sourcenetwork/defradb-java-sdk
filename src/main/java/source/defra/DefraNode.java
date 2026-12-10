@@ -158,7 +158,7 @@ public class DefraNode {
     private long peerKeyringHandle;
     private long linkHostHandle;
     private DefraLinkHost linkHost;
-    private DefraLinks links;
+    private DefraLinkEvents linkEvents;
 	private static class ActiveSubscription {
 		final String handle;
 		final Consumer<String> callback;
@@ -214,11 +214,11 @@ public class DefraNode {
 		this.nodePtr = result.nodePtr;
 		if (host != null) {
 			this.linkHost = host;
-			this.links = new DefraLinks(this, this.nodePtr);
+			this.linkEvents = new DefraLinkEvents(this, this.nodePtr);
 			try {
-				host.attach(this.links);
+				host.attach(this.linkEvents);
 			} catch (RuntimeException | Error e) {
-				this.links.invalidate();
+				this.linkEvents.invalidate();
 				NodeCloseNative(this.nodePtr);
 				NativeCallbacks.releaseFilter(filter);
 				NativeCallbacks.releaseKeyring(keyring);
@@ -264,7 +264,7 @@ public class DefraNode {
 			try {
 				this.linkHost.detach();
 			} finally {
-				this.links.invalidate();
+				this.linkEvents.invalidate();
 			}
 		}
         DefraResult result = NodeCloseNative(this.nodePtr);

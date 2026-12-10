@@ -18,31 +18,29 @@ package source.defra;
  *
  * <p>The node decides which devices get a link, proves who is on the other
  * end, and frames its traffic: the host only finds devices, opens and
- * accepts channels, and moves bytes. It reports what the radio does through
- * the {@link DefraLinks} it is given in {@link #attach}.</p>
+ * accepts channels, and moves bytes. It reports what the radio does to the
+ * {@link DefraLinkEvents} it is given in {@link #attach}.</p>
+ *
+ * <p>The host names each link with a handle of its own, never reused (a
+ * counter will do), and reports it with {@link DefraLinkEvents#opened} or
+ * {@link DefraLinkEvents#accepted} once the channel can take bytes. The node
+ * names only handles it was given.</p>
  *
  * <p>DefraDB calls {@link #open}, {@link #send}, {@link #close} and
  * {@link #resume} on its network thread, which never waits on Java: each must
  * return at once, be thread-safe, and must not call DefraDB (the node or
- * {@link DefraLinks}) before it returns. Do that work on the host's own
+ * {@link DefraLinkEvents}) before it returns. Do that work on the host's own
  * threads.</p>
  */
 public interface DefraLinkHost {
 
-    /** {@link #send}'s answer: the bytes were queued. */
-    int SEND_QUEUED = 0;
-    /** {@link #send}'s answer: the link's queue is full and the bytes were dropped. */
-    int SEND_FULL = 1;
-    /** {@link #send}'s answer: the link is gone. */
-    int SEND_GONE = 2;
-
     /**
-     * The node has started: report to {@code links} from now on. Called on
+     * The node has started: report to {@code events} from now on. Called on
      * the thread that constructed the node, which may call DefraDB.
      *
-     * @param links where the radio's events go
+     * @param events where the radio's events go
      */
-    void attach(DefraLinks links);
+    void attach(DefraLinkEvents events);
 
     /**
      * The node is closing: stop the radio and close every channel. Nothing
@@ -53,9 +51,9 @@ public interface DefraLinkHost {
 
     /**
      * Opens a channel to {@code device}, a token the host gave in
-     * {@link DefraLinks#discovered}. Answer later, from another thread, with
-     * {@link DefraLinks#opened} naming {@code request}, or
-     * {@link DefraLinks#openFailed}.
+     * {@link DefraLinkEvents#discovered}. Answer later, from another thread,
+     * with {@link DefraLinkEvents#opened} naming {@code request}, or
+     * {@link DefraLinkEvents#openFailed}.
      *
      * @param request the open request, named again in the answer
      * @param device the device to open a channel to
@@ -63,28 +61,31 @@ public interface DefraLinkHost {
     void open(long request, long device);
 
     /**
-     * Queues {@code bytes} on {@code link}, without blocking. It can name a
-     * link before {@link DefraLinks#opened} has returned its ID: queue those
-     * bytes too.
+     * Queues {@code bytes} on {@code link}, without blocking. It may name a
+     * link whose {@link DefraLinkEvents#opened} or
+     * {@link DefraLinkEvents#accepted} has not returned yet.
      *
-     * @param link the link
+     * @param link the link's handle
      * @param bytes the bytes to send, owned by the host from now on
-     * @return {@link #SEND_QUEUED}, {@link #SEND_FULL} or {@link #SEND_GONE}
+     * @return whether the bytes were queued; false when the link's queue is
+     *     full or the link is gone, and the bytes are dropped
      */
-    int send(long link, byte[] bytes);
+    boolean send(long link, byte[] bytes);
 
     /**
-     * Closes {@code link}; report it with {@link DefraLinks#closed} once it is.
+     * Closes {@code link}; report it with {@link DefraLinkEvents#closed} once
+     * it is.
      *
-     * @param link the link
+     * @param link the link's handle
      */
     void close(long link);
 
     /**
      * The node has room again for what {@code link} receives, after
-     * {@link DefraLinks#received} answered {@link DefraLinks#RECEIVED_FULL}.
+     * {@link DefraLinkEvents#received} answered
+     * {@link DefraLinkEvents#RECEIVED_FULL}.
      *
-     * @param link the link
+     * @param link the link's handle
      */
     void resume(long link);
 }

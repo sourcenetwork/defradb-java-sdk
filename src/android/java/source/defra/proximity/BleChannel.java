@@ -19,8 +19,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
-import source.defra.DefraLinkHost;
-import source.defra.DefraLinks;
+import source.defra.DefraLinkEvents;
 
 /**
  * One L2CAP channel carrying one link: a reader thread that hands what
@@ -28,8 +27,11 @@ import source.defra.DefraLinks;
  * that drains a send queue bounded in bytes. The node frames its datagrams,
  * so the channel only moves bytes.
  *
- * <p>Whoever closes the channel, its reader reports the link closed to the
- * node exactly once, from its own thread.</p>
+ * <p>It takes sends from the moment it exists, so the radio reports the link
+ * only once the channel is made; the threads start after the node took the
+ * link. Whoever closes a started channel, its reader reports the link closed
+ * to the node exactly once, from its own thread; a channel never started
+ * reports nothing.</p>
  */
 final class BleChannel {
 
@@ -44,7 +46,7 @@ final class BleChannel {
     final long openedAtMs;
 
     private final BluetoothSocket socket;
-    private final DefraLinks links;
+    private final DefraLinkEvents events;
     private final Runnable onClosed;
     private final LinkedBlockingQueue<byte[]> queue = new LinkedBlockingQueue<>();
     private final AtomicLong queued = new AtomicLong();
@@ -55,13 +57,13 @@ final class BleChannel {
     private final AtomicLong bytesOut = new AtomicLong();
     private Thread writer;
 
-    BleChannel(long link, BluetoothSocket socket, String peerID, boolean inbound, DefraLinks links, Runnable onClosed) {
+    BleChannel(long link, BluetoothSocket socket, String peerID, boolean inbound, DefraLinkEvents events, Runnable onClosed) {
         this.link = link;
         this.socket = socket;
         this.address = socket.getRemoteDevice().getAddress();
         this.peerID = peerID;
         this.inbound = inbound;
-        this.links = links;
+        this.events = events;
         this.onClosed = onClosed;
         this.openedAtMs = System.currentTimeMillis();
     }
@@ -76,17 +78,17 @@ final class BleChannel {
         reader.start();
     }
 
-    /** Queues {@code bytes} without blocking: {@link DefraLinkHost#SEND_QUEUED}, {@code _FULL} or {@code _GONE}. */
-    int send(byte[] bytes) {
+    /** Queues {@code bytes} without blocking; false when closed or full. */
+    boolean send(byte[] bytes) {
         if (closed.get()) {
-            return DefraLinkHost.SEND_GONE;
+            return false;
         }
         if (queued.addAndGet(bytes.length) > MAX_QUEUED_BYTES) {
             queued.addAndGet(-bytes.length);
-            return DefraLinkHost.SEND_FULL;
+            return false;
         }
         queue.add(bytes);
-        return DefraLinkHost.SEND_QUEUED;
+        return true;
     }
 
     /** The node has room again: the reader offers what it holds. */
@@ -138,7 +140,7 @@ final class BleChannel {
             // The channel dropped or was closed.
         } finally {
             close();
-            links.closed(link);
+            events.closed(link);
             onClosed.run();
         }
     }
@@ -150,11 +152,11 @@ final class BleChannel {
             synchronized (room) {
                 paused = true;
             }
-            int status = links.received(link, buffer, 0, n);
-            if (status == DefraLinks.RECEIVED_TAKEN) {
+            int status = events.received(link, buffer, 0, n);
+            if (status == DefraLinkEvents.RECEIVED_TAKEN) {
                 return true;
             }
-            if (status != DefraLinks.RECEIVED_FULL) {
+            if (status != DefraLinkEvents.RECEIVED_FULL) {
                 return false;
             }
             synchronized (room) {
