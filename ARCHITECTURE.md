@@ -36,7 +36,7 @@ Some calls hand DefraDB a C callback: asynchronous queries, remote signers (`Def
 - The wrapper attaches a DefraDB thread to the JVM as a daemon on its first callback, and a thread-specific key detaches it as the thread exits. A node's worker threads end when it closes, and Android aborts the process if an attached thread exits.
 - No DefraDB thread waits for Java code. Query results are delivered to a future on an SDK thread. Remote signing uses defradb.rs's asynchronous signer form: the wrapper returns immediately, the Java signer runs on an SDK thread, and its signature is handed back with `defra_remote_sign_complete`.
 - A registered remote signer stays referenced for the life of the process, because nodes keep signing through it after its identity handles are freed.
-- A link host's callbacks run on DefraDB's network thread, which never waits: the host only queues each request for its own threads (`DefraProximity` opens channels on a pool and moves bytes with a reader and a writer thread per channel, its send queue bounded in bytes). The host reports what its radio does through `DefraLinks`, whose calls copy their arguments and return at once.
+- A link host's callbacks run on DefraDB's network thread, which never waits: the host only queues each request for its own threads (`DefraProximity` opens channels on a pool and moves bytes with a reader and a writer thread per channel, its send queue bounded in bytes). The host names each link with a handle of its own and reports what its radio does through `DefraLinkEvents`, whose calls copy their arguments and return at once.
 
 ## Runtime lifecycle
 

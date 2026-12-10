@@ -6,7 +6,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 
 import source.defra.DefraException;
 import source.defra.DefraLinkHost;
-import source.defra.DefraLinks;
+import source.defra.DefraLinkEvents;
 import source.defra.DefraNode;
 import source.defra.DefraNodeInitOptions;
 
@@ -25,11 +25,13 @@ public class DefraLinksTest {
         final ConcurrentLinkedQueue<Long> closes = new ConcurrentLinkedQueue<>();
         final Deque<Object[]> held = new ArrayDeque<>();
         final Map<Long, Long> pairs = new ConcurrentHashMap<>();
-        volatile DefraLinks links;
+        volatile DefraLinkEvents links;
         volatile boolean detached;
+        // The last link handle this host gave out.
+        long handles;
 
         @Override
-        public void attach(DefraLinks links) {
+        public void attach(DefraLinkEvents links) {
             this.links = links;
         }
 
@@ -44,9 +46,9 @@ public class DefraLinksTest {
         }
 
         @Override
-        public int send(long link, byte[] bytes) {
+        public boolean send(long link, byte[] bytes) {
             sends.add(new Object[] {link, bytes});
-            return SEND_QUEUED;
+            return true;
         }
 
         @Override
@@ -66,11 +68,15 @@ public class DefraLinksTest {
             Host theirs = hosts[1 - me];
             long[] open;
             while ((open = mine.opens.poll()) != null) {
-                long them = theirs.links.opened(0, 1, true);
-                long us = mine.links.opened(open[0], open[1], false);
-                check(them != 0 && us != 0, "a link end was refused");
+                // The channel takes bytes at both ends before either node
+                // hears of it, each end under its own host's handle.
+                long us = ++mine.handles;
+                long them = ++theirs.handles;
                 mine.pairs.put(us, them);
                 theirs.pairs.put(them, us);
+                check(theirs.links.accepted(1, them), "the far end was refused");
+                check(mine.links.opened(open[0], us), "the near end was refused");
+                check(!theirs.links.accepted(2, them), "a handle already open was taken again");
             }
             Object[] send;
             while ((send = mine.sends.poll()) != null) {
@@ -80,7 +86,7 @@ public class DefraLinksTest {
                 Long them = mine.pairs.get((Long) send[0]);
                 if (them != null) {
                     byte[] bytes = (byte[]) send[1];
-                    if (theirs.links.received(them, bytes, 0, bytes.length) == DefraLinks.RECEIVED_FULL) {
+                    if (theirs.links.received(them, bytes) == DefraLinkEvents.RECEIVED_FULL) {
                         break;
                     }
                 }
@@ -140,10 +146,11 @@ public class DefraLinksTest {
         radio.setDaemon(true);
         radio.start();
 
+        // A malformed peer ID is ignored, and changes nothing.
+        hosts[0].links.discovered(2, "not a peer id");
         for (int me = 0; me < 2; me++) {
-            check(hosts[me].links.discovered(1, ids[1 - me]), "the node refused the sighting");
+            hosts[me].links.discovered(1, ids[1 - me]);
         }
-        check(!hosts[0].links.discovered(2, "not a peer id"), "a malformed peer ID was taken");
 
         for (int me = 0; me < 2; me++) {
             long deadline = System.currentTimeMillis() + 20_000;
@@ -160,12 +167,12 @@ public class DefraLinksTest {
 
         radio.interrupt();
         radio.join();
-        DefraLinks links = hosts[0].links;
+        DefraLinkEvents links = hosts[0].links;
         for (DefraNode node : nodes) {
             node.close();
         }
         check(hosts[0].detached && hosts[1].detached, "a host was not detached");
-        check(links.received(1, new byte[1], 0, 1) == DefraLinks.RECEIVED_UNKNOWN,
+        check(links.received(1, new byte[1]) == DefraLinkEvents.RECEIVED_UNKNOWN,
                 "links answered after their node closed");
         System.out.println("Test passed.");
     }
