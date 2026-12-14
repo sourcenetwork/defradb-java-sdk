@@ -313,13 +313,18 @@ public class DefraNode {
 	}
 
     /**
-     * Closes the node and releases its native resources.
+     * Closes the node and releases its native resources. Subscription events
+     * not yet handed to their callback are dropped; a callback already running
+     * finishes.
      *
      * @throws DefraException if DefraDB rejects the operation
      */
     public void close() throws DefraException {
 		dispatcherRunning = false;
 		dispatcherThread.interrupt();
+		for (ActiveSubscription sub : subscriptions.values()) {
+			sub.cancel();
+		}
 		callbackExecutor.shutdown();
 		if (this.linkHost != null) {
 			// The radio stops first, so nothing it reports reaches a closed node.
