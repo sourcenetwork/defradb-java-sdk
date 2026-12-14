@@ -1,6 +1,7 @@
 import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.math.BigInteger;
 import java.security.KeyPair;
@@ -9,7 +10,11 @@ import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.concurrent.ExecutionException;
@@ -194,6 +199,7 @@ public class DefraApiTest {
         ok("executeQuery mutation", () -> node.executeQuery("mutation { add_User(input: {name: \"Carol\"}) { _docID } }", "", ""));
         check("subscription delivers an event", event.await(10, TimeUnit.SECONDS), "no event within 10s");
         ok("unsubscribe", () -> { node.unsubscribe(subscription); return null; });
+        subscriptionOrder(node);
 
         // Indexes.
         ok("newIndex", () -> node.newIndex("by_name", "name", false, users()));
@@ -249,6 +255,105 @@ public class DefraApiTest {
         rustAdditions(node, owner, collection);
         pincOptions();
         rest(node, docID);
+    }
+
+    /**
+     * One subscription's callbacks run in order and one at a time, a callback
+     * that throws is logged and loses only its own event, and nothing queued
+     * is delivered after unsubscribe.
+     */
+    static void subscriptionOrder(DefraNode node) throws Exception {
+        ok("addCollection Ordered", () -> node.addCollection("type Ordered { n: Int }"));
+        int count = 12;
+        List<Integer> seen = Collections.synchronizedList(new ArrayList<>());
+        List<String> overlaps = Collections.synchronizedList(new ArrayList<>());
+        List<LogRecord> logged = Collections.synchronizedList(new ArrayList<>());
+        AtomicBoolean running = new AtomicBoolean();
+        CountDownLatch finished = new CountDownLatch(1);
+        Pattern number = Pattern.compile("\"n\":\\s*(\\d+)");
+
+        Logger logger = Logger.getLogger("source.defra");
+        Handler handler = new Handler() {
+            @Override public void publish(LogRecord record) { logged.add(record); }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        logger.addHandler(handler);
+        logger.setUseParentHandlers(false);
+        try {
+            String subscription = node.subscribe("subscription { Ordered { n } }", value -> {
+                if (!running.compareAndSet(false, true)) {
+                    overlaps.add(value);
+                    return;
+                }
+                try {
+                    Matcher match = number.matcher(value);
+                    match.find();
+                    int n = Integer.parseInt(match.group(1));
+                    // The earlier the event the slower its callback, so events
+                    // handed to several threads would finish out of order.
+                    sleep(15L * (count - n));
+                    seen.add(n);
+                    if (n == count - 1) {
+                        finished.countDown();
+                    }
+                    if (n == 3) {
+                        throw new IllegalStateException("a failing callback");
+                    }
+                } finally {
+                    running.set(false);
+                }
+            });
+            List<Integer> expected = new ArrayList<>();
+            for (int n = 0; n < count; n++) {
+                addOrdered(node, n);
+                expected.add(n);
+            }
+            check("every ordered event is delivered", finished.await(10, TimeUnit.SECONDS), String.valueOf(seen));
+            node.unsubscribe(subscription);
+            check("callbacks run in order", seen.equals(expected), String.valueOf(seen));
+            check("callbacks do not overlap", overlaps.isEmpty(), String.valueOf(overlaps));
+            check("a failing callback is logged",
+                logged.size() == 1 && logged.get(0).getThrown() instanceof IllegalStateException, logged.size() + " records");
+        } finally {
+            logger.removeHandler(handler);
+            logger.setUseParentHandlers(true);
+        }
+
+        // The first callback holds the rest in the queue until after unsubscribe.
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<String> late = Collections.synchronizedList(new ArrayList<>());
+        String held = node.subscribe("subscription { Ordered { n } }", value -> {
+            late.add(value);
+            started.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        for (int n = 0; n < 3; n++) {
+            addOrdered(node, 100 + n);
+        }
+        check("the held callback starts", started.await(10, TimeUnit.SECONDS), String.valueOf(late));
+        sleep(200);
+        node.unsubscribe(held);
+        release.countDown();
+        sleep(200);
+        check("nothing is delivered after unsubscribe", late.size() == 1, String.valueOf(late));
+    }
+
+    static void addOrdered(DefraNode node, int n) throws DefraException {
+        node.executeQuery("mutation { add_Ordered(input: {n: " + n + "}) { _docID } }", "", "");
+    }
+
+    static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     static void exerciseTransaction(DefraTransaction txn, DefraCollection collection, String docID, DefraIdentity owner) {

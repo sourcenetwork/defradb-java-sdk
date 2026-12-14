@@ -40,7 +40,7 @@ Some calls hand DefraDB a C callback: asynchronous queries, remote signers (`Def
 
 ## Runtime lifecycle
 
-Constructing `DefraNode` creates an embedded native node and retains its native handle. The node also owns a background dispatcher for subscription and event callbacks. Calling `DefraNode.close()` stops that dispatcher, detaches its link host (which stops the radio first, so nothing it reports reaches a closed node), releases the native node, and releases its replication filter, keyring and link host, so applications must close every node they create.
+Constructing `DefraNode` creates an embedded native node and retains its native handle. The node also owns a background dispatcher for subscription and event callbacks. It queues events per subscription, and one thread at a time works through each queue, so a callback gets its events in order and never overlaps itself, while a slow one does not hold up other subscriptions. Calling `DefraNode.close()` stops that dispatcher, detaches its link host (which stops the radio first, so nothing it reports reaches a closed node), releases the native node, and releases its replication filter, keyring and link host, so applications must close every node they create.
 
 Native libraries are loaded from the packaged artifact by `NativeLoader`. Linux builds locate the paired shared objects beside one another through an `$ORIGIN` runtime search path; macOS uses `@loader_path` and `.dylib` libraries; Android selects libraries from the device ABI directory in the AAR. `JNI_OnLoad` registers every native method and caches the classes the wrapper builds, so a mismatch between the Java declarations and the wrapper fails at load time.
 
