@@ -14,11 +14,15 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONException;
 
+import java.util.ArrayDeque;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * An embedded DefraDB node.
@@ -159,13 +163,66 @@ public class DefraNode {
     private long linkHostHandle;
     private DefraLinkHost linkHost;
     private DefraLinkEvents linkEvents;
+	private static final Logger LOG = Logger.getLogger("source.defra");
+
+	/**
+	 * A subscription's callback and the events waiting for it. One executor
+	 * thread at a time works through the queue, so the callback sees events in
+	 * order and never runs twice at once; other subscriptions do not wait.
+	 */
 	private static class ActiveSubscription {
 		final String handle;
-		final Consumer<String> callback;
+		private final Consumer<String> callback;
+		// Guarded by itself, as are the flags.
+		private final ArrayDeque<String> events = new ArrayDeque<>();
+		private boolean draining;
+		private boolean cancelled;
 
 		ActiveSubscription(String handle, Consumer<String> callback) {
 			this.handle = handle;
 			this.callback = callback;
+		}
+
+		/** Queues an event, and has `executor` work through the queue unless one of its threads already is. */
+		void deliver(String value, ExecutorService executor) {
+			synchronized (events) {
+				if (cancelled) {
+					return;
+				}
+				events.add(value);
+				if (draining) {
+					return;
+				}
+				draining = true;
+			}
+			executor.execute(this::drain);
+		}
+
+		/** Drops the events not yet handed to the callback, and any later one. */
+		void cancel() {
+			synchronized (events) {
+				cancelled = true;
+				events.clear();
+			}
+		}
+
+		private void drain() {
+			while (true) {
+				String value;
+				synchronized (events) {
+					value = events.poll();
+					if (value == null) {
+						draining = false;
+						return;
+					}
+				}
+				try {
+					callback.accept(value);
+				} catch (Throwable t) {
+					// The next event is still delivered.
+					LOG.log(Level.WARNING, "a subscription callback failed", t);
+				}
+			}
 		}
 	}
 
@@ -234,7 +291,12 @@ public class DefraNode {
 					ActiveSubscription sub = entry.getValue();
 					DefraResult poll = PollSubscriptionNative(sub.handle);
 					if (poll.status == 0 && poll.value != null && !poll.value.isEmpty()) {
-						callbackExecutor.submit(() -> sub.callback.accept(poll.value));
+						try {
+							sub.deliver(poll.value, callbackExecutor);
+						} catch (RejectedExecutionException e) {
+							// The node is closing.
+							return;
+						}
 					}
 				}
 				try {
@@ -2242,6 +2304,11 @@ public class DefraNode {
 	/**
 	 * Subscribes to a GraphQL query and dispatches each result to a callback.
 	 *
+	 * <p>The callback gets results in order, one at a time: it must not wait
+	 * for a later result of the same subscription. An exception it throws is
+	 * logged to the {@code source.defra} logger, and the next result still
+	 * follows.</p>
+	 *
 	 * @param query GraphQL query
 	 * @param callback consumer invoked for each subscription result
 	 * @return the subscription identifier
@@ -2275,7 +2342,8 @@ public class DefraNode {
 	}
 
 	/**
-	 * Cancels a query subscription.
+	 * Cancels a query or event subscription. Events not yet handed to its
+	 * callback are dropped; a callback already running finishes.
 	 *
 	 * @param id replicator identifier
 	 * @throws DefraException if DefraDB rejects the operation
@@ -2283,6 +2351,7 @@ public class DefraNode {
 	public void unsubscribe(String id) throws DefraException {
 		ActiveSubscription sub = subscriptions.remove(id);
 		if (sub != null) {
+			sub.cancel();
             DefraResult result = CloseSubscriptionNative(id);
             if (result.status != 0) {
                 throw new DefraException(result.error);
@@ -2409,7 +2478,8 @@ public class DefraNode {
 
     /**
      * Subscribes to node events, delivering each to {@code callback} on an
-     * SDK thread. End it with {@link #unsubscribe(String)}.
+     * SDK thread, in order and one at a time, as for {@link #subscribe}. End
+     * it with {@link #unsubscribe(String)}.
      *
      * @param names comma-separated event names
      * @param callback receives each event as JSON
