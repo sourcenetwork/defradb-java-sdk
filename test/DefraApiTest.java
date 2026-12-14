@@ -260,7 +260,7 @@ public class DefraApiTest {
     /**
      * One subscription's callbacks run in order and one at a time, a callback
      * that throws is logged and loses only its own event, and nothing queued
-     * is delivered after unsubscribe.
+     * is delivered after unsubscribe or close.
      */
     static void subscriptionOrder(DefraNode node) throws Exception {
         ok("addCollection Ordered", () -> node.addCollection("type Ordered { n: Int }"));
@@ -342,6 +342,33 @@ public class DefraApiTest {
         release.countDown();
         sleep(200);
         check("nothing is delivered after unsubscribe", late.size() == 1, String.valueOf(late));
+
+        // The same, until after the node closes.
+        CountDownLatch startedClosing = new CountDownLatch(1);
+        CountDownLatch releaseClosing = new CountDownLatch(1);
+        List<String> afterClose = Collections.synchronizedList(new ArrayList<>());
+        DefraNodeInitOptions closingOptions = new DefraNodeInitOptions();
+        closingOptions.inMemory = true;
+        DefraNode closing = new DefraNode(closingOptions);
+        closing.addCollection("type Ordered { n: Int }");
+        closing.subscribe("subscription { Ordered { n } }", value -> {
+            afterClose.add(value);
+            startedClosing.countDown();
+            try {
+                releaseClosing.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        for (int n = 0; n < 3; n++) {
+            addOrdered(closing, n);
+        }
+        check("the held callback starts before close", startedClosing.await(10, TimeUnit.SECONDS), String.valueOf(afterClose));
+        sleep(200);
+        ok("close with events queued", () -> { closing.close(); return null; });
+        releaseClosing.countDown();
+        sleep(200);
+        check("nothing is delivered after close", afterClose.size() == 1, String.valueOf(afterClose));
     }
 
     static void addOrdered(DefraNode node, int n) throws DefraException {
