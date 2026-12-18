@@ -883,14 +883,20 @@ static jobject action_list(JNIEnv* env, jobject thiz, jlong target, jlong identi
 // Backup, blocks and the store dump
 //=============================================================================
 
-static jobject backup_export(JNIEnv* env, jobject thiz, jlong target, jstring filepath, jstring collections, jstring format, jboolean pretty) {
+static jobject backup_export(JNIEnv* env, jobject thiz, jlong target, jstring filepath, jlong identity, jstring collections, jstring format,
+                             jboolean include_keys, jstring parents, jstring recipients, jstring passphrase_file, jstring identity_file) {
     UNUSED(thiz);
     ARGS;
     const char* filepath_c = str(&a, filepath);
     DefraBackupExportOptions opts = {
+        .identity = H(identity),
         .collections = str(&a, collections),
         .format = str(&a, format),
-        .pretty = B(pretty),
+        .include_keys = B(include_keys),
+        .parents = str(&a, parents),
+        .recipients = str(&a, recipients),
+        .passphrase_file = str(&a, passphrase_file),
+        .identity_file = str(&a, identity_file),
     };
     if (abandoned(&a)) return NULL;
     jobject res = result(env, defra_backup_export(H(target), filepath_c, opts));
@@ -898,12 +904,16 @@ static jobject backup_export(JNIEnv* env, jobject thiz, jlong target, jstring fi
     return res;
 }
 
-static jobject backup_import(JNIEnv* env, jobject thiz, jlong target, jstring filepath) {
+static jobject backup_import(JNIEnv* env, jobject thiz, jlong target, jstring filepath, jlong identity, jstring identity_file, jstring passphrase_file) {
     UNUSED(thiz);
     ARGS;
     const char* filepath_c = str(&a, filepath);
+    DefraBackupImportOptions opts = {
+        .identity = H(identity),
+        .identity_file = str(&a, identity_file),
+        .passphrase_file = str(&a, passphrase_file),
+    };
     if (abandoned(&a)) return NULL;
-    DefraBackupImportOptions opts = { .identity = 0 };
     jobject res = result(env, defra_backup_import(H(target), filepath_c, opts));
     args_free(&a);
     return res;
@@ -1867,8 +1877,8 @@ static jobject profiling_stop(JNIEnv* env, jclass cls) {
     M("ACPAddNACActorRelationshipNative", "(JJ" S S ")" R, acp_nac_relationship_add), \
     M("ACPDeleteNACActorRelationshipNative", "(JJ" S S ")" R, acp_nac_relationship_delete), \
     M("ACPGetNACStatusNative", "(JJ)" R, acp_nac_status), \
-    M("BasicExportNative", "(J" S S S "Z)" R, backup_export), \
-    M("BasicImportNative", "(J" S ")" R, backup_import), \
+    M("BasicExportNative", "(J" S "J" S S "Z" S S S S ")" R, backup_export), \
+    M("BasicImportNative", "(J" S "J" S S ")" R, backup_import), \
     M("VerifyBlockSignatureNative", "(J" S S S "J)" R, block_verify), \
     M("AddCollectionNative", "(J" S "J)" R, collection_add), \
     M("DescribeCollectionNative", "(J" CO "J)" R, collection_describe), \

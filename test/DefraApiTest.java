@@ -20,6 +20,8 @@ import java.util.regex.Pattern;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
+import source.defra.DefraBackupExportOptions;
+import source.defra.DefraBackupImportOptions;
 import source.defra.DefraCollection;
 import source.defra.DefraCollectionOptions;
 import source.defra.DefraException;
@@ -474,21 +476,143 @@ public class DefraApiTest {
         }
     }
 
+    // An age X25519 test key pair, the one defradb.rs's own FFI backup tests use.
+    static final String AGE_RECIPIENT = "age1htyq3wktz602lkqacc0ewly7dcen4tpc36nk2xcc45sctlvka5wqtdmlcp";
+    static final String AGE_SECRET = "AGE-SECRET-KEY-1XZ2YJ5E8HV8L9K5G3NVM7324DLJQUL8X943DZ4Y7EF0Q6L5AQFKQC5T5GX";
+
+    // CAR block backups: plain, encrypted to a recipient and with a
+    // passphrase, imported into fresh nodes, and an incremental one over an
+    // encrypted parent.
+    static void backups(DefraNode node) throws Exception {
+        File dir = Files.createTempDirectory("defra").toFile();
+        File all = new File(dir, "all.car");
+        // The node holds an encrypted User document, so a plain export of
+        // everything needs its keys.
+        refuses("basicExport without the keys of an encrypted document", "plaintext encryption keys", () -> { node.basicExport(all.getPath()); return null; });
+        check("a refused basicExport leaves no file", !all.exists() && !new File(dir, "all.car.temp").exists(), "left " + all);
+        DefraBackupExportOptions withKeys = new DefraBackupExportOptions();
+        withKeys.includeKeys = true;
+        ok("basicExport with keys", () -> { node.basicExport(all.getPath(), withKeys); return null; });
+        check("basicExport writes the file", all.length() > 0, "empty or missing " + all);
+
+        ok("addCollection for backups", () -> node.addCollection("type Imported { name: String }"));
+        DefraCollectionOptions imported = new DefraCollectionOptions();
+        imported.name = "Imported";
+        ok("addDocument for backups", () -> node.addDocument("{\"name\":\"Zed\"}", false, "", imported));
+
+        File plain = new File(dir, "plain.car");
+        DefraBackupExportOptions some = new DefraBackupExportOptions();
+        some.collections = new String[] { "Imported" };
+        ok("basicExport some collections", () -> { node.basicExport(plain.getPath(), some); return null; });
+        check("a plain backup is not an age file", !startsWith(plain, "age-encryption.org/"), "age header in " + plain);
+        ok("basicExport with the deprecated form", () -> { node.basicExport(plain.getPath(), new String[] { "Imported" }, "car", false); return null; });
+        refuses("basicExport as JSON", "unsupported export format", () -> { node.basicExport(plain.getPath(), new String[0], "json", false); return null; });
+
+        File identityFile = new File(dir, "key.txt");
+        Files.write(identityFile.toPath(), (AGE_SECRET + "\n").getBytes("UTF-8"));
+        File passphraseFile = new File(dir, "passphrase.txt");
+        Files.write(passphraseFile.toPath(), "correct horse battery staple\n".getBytes("UTF-8"));
+        File wrongPassphraseFile = new File(dir, "wrong.txt");
+        Files.write(wrongPassphraseFile.toPath(), "not the passphrase\n".getBytes("UTF-8"));
+
+        File toRecipient = new File(dir, "recipient.car");
+        DefraBackupExportOptions recipient = new DefraBackupExportOptions();
+        recipient.collections = new String[] { "Imported" };
+        recipient.recipients = new String[] { AGE_RECIPIENT };
+        ok("basicExport to a recipient", () -> { node.basicExport(toRecipient.getPath(), recipient); return null; });
+        check("a recipient's backup is an age file", startsWith(toRecipient, "age-encryption.org/"), "no age header in " + toRecipient);
+
+        File withPassphrase = new File(dir, "passphrase.car");
+        DefraBackupExportOptions passphrase = new DefraBackupExportOptions();
+        passphrase.collections = new String[] { "Imported" };
+        passphrase.passphraseFile = passphraseFile.getPath();
+        ok("basicExport with a passphrase", () -> { node.basicExport(withPassphrase.getPath(), passphrase); return null; });
+        check("a passphrase backup is an age file", startsWith(withPassphrase, "age-encryption.org/"), "no age header in " + withPassphrase);
+
+        DefraBackupExportOptions both = new DefraBackupExportOptions();
+        both.recipients = new String[] { AGE_RECIPIENT };
+        both.passphraseFile = passphraseFile.getPath();
+        refuses("basicExport to a recipient and with a passphrase", "not both", () -> { node.basicExport(new File(dir, "both.car").getPath(), both); return null; });
+        DefraBackupExportOptions badRecipient = new DefraBackupExportOptions();
+        badRecipient.recipients = new String[] { "age1notarecipient" };
+        refuses("basicExport to an invalid recipient", "invalid age recipient", () -> { node.basicExport(new File(dir, "bad.car").getPath(), badRecipient); return null; });
+
+        // An incremental export whose parent is encrypted opens it with the
+        // identity file.
+        DefraBackupExportOptions incremental = new DefraBackupExportOptions();
+        incremental.collections = new String[] { "Imported" };
+        incremental.parents = new String[] { toRecipient.getPath() };
+        refuses("basicExport over an encrypted parent without its key", "the backup is encrypted", () -> { node.basicExport(new File(dir, "nokey.car").getPath(), incremental); return null; });
+        incremental.identityFile = identityFile.getPath();
+        ok("basicExport over an encrypted parent", () -> { node.basicExport(new File(dir, "incremental.car").getPath(), incremental); return null; });
+
+        DefraBackupImportOptions byIdentity = new DefraBackupImportOptions();
+        byIdentity.identityFile = identityFile.getPath();
+        DefraBackupImportOptions byPassphrase = new DefraBackupImportOptions();
+        byPassphrase.passphraseFile = passphraseFile.getPath();
+        DefraBackupImportOptions byWrongPassphrase = new DefraBackupImportOptions();
+        byWrongPassphrase.passphraseFile = wrongPassphraseFile.getPath();
+        restores("basicImport a plain backup", plain, null);
+        restores("basicImport a recipient's backup", toRecipient, byIdentity);
+        restores("basicImport a passphrase backup", withPassphrase, byPassphrase);
+        restoreRefused("basicImport an encrypted backup without a key", toRecipient, null, "the backup is encrypted");
+        restoreRefused("basicImport with the wrong passphrase", withPassphrase, byWrongPassphrase, "passphrase");
+        restoreRefused("basicImport a plain backup with a key", plain, byIdentity, "not encrypted");
+    }
+
+    static boolean startsWith(File file, String prefix) throws Exception {
+        byte[] bytes = Files.readAllBytes(file.toPath());
+        byte[] expected = prefix.getBytes("UTF-8");
+        if (bytes.length < expected.length) {
+            return false;
+        }
+        for (int i = 0; i < expected.length; i++) {
+            if (bytes[i] != expected[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // A fresh in-memory node in development mode, which imports backups.
+    static DefraNode restoreNode() throws DefraException {
+        DefraNodeInitOptions options = new DefraNodeInitOptions();
+        options.inMemory = true;
+        options.enableDevelopment = true;
+        return new DefraNode(options);
+    }
+
+    static void restores(String name, File backup, DefraBackupImportOptions options) throws Exception {
+        DefraNode fresh = (DefraNode) ok(name + ": new node", DefraApiTest::restoreNode);
+        if (fresh == null) {
+            return;
+        }
+        try {
+            ok(name, () -> { fresh.basicImport(backup.getPath(), options); return null; });
+            String rows = (String) ok(name + ": query", () -> fresh.executeQuery("{ Imported { name } }", "", ""));
+            check(name + " lands the document", rows != null && rows.contains("Zed"), String.valueOf(rows));
+        } finally {
+            fresh.close();
+        }
+    }
+
+    static void restoreRefused(String name, File backup, DefraBackupImportOptions options, String expected) throws Exception {
+        DefraNode fresh = (DefraNode) ok(name + ": new node", DefraApiTest::restoreNode);
+        if (fresh == null) {
+            return;
+        }
+        try {
+            refuses(name, expected, () -> { fresh.basicImport(backup.getPath(), options); return null; });
+        } finally {
+            fresh.close();
+        }
+    }
+
     static void rest(DefraNode node, String docID) throws Exception {
         String beforeDelete = (String) ok("query before deleteDocument", () -> node.getDocument(docID, false, users()));
         check("Alice is there before the end", beforeDelete != null && beforeDelete.contains("Alice"), String.valueOf(beforeDelete));
 
-        // Backup and the dump.
-        File backup = new File(Files.createTempDirectory("defra").toFile(), "backup.json");
-        ok("basicExport", () -> { node.basicExport(backup.getPath()); return null; });
-        check("basicExport writes the file", backup.length() > 0, "empty or missing " + backup);
-        ok("basicExport some collections", () -> { node.basicExport(backup.getPath(), new String[] { "User" }, "json", true); return null; });
-        ok("addCollection for import", () -> node.addCollection("type Imported { name: String }"));
-        File importFile = new File(backup.getParentFile(), "import.json");
-        Files.write(importFile.toPath(), "{\"Imported\": [{\"name\": \"Zed\"}]}".getBytes("UTF-8"));
-        ok("basicImport", () -> { node.basicImport(importFile.getPath()); return null; });
-        String imported2 = (String) ok("query imported", () -> node.executeQuery("{ Imported { name } }", "", ""));
-        check("basicImport lands the document", imported2 != null && imported2.contains("Zed"), String.valueOf(imported2));
+        backups(node);
         ok("printDump", () -> { node.printDump(); return null; });
         reaches("verifyBlockSignature", () -> node.verifyBlockSignature("secp256k1", "00", "bafy"));
 

@@ -53,8 +53,10 @@ public class DefraNodeInitOptions {
     /**
      * Whether the node runs in development mode, as
      * {@code defradb start --development}: only then does it serve
-     * {@code printDump}, {@code basicExport}, {@code basicImport} and
-     * {@code ACPPurgeNAC}. Off by default.
+     * {@code printDump} and {@code ACPPurgeNAC}, and, on a node without node
+     * access control, {@code basicExport} and {@code basicImport} (with it,
+     * those need the {@code backup-export} and {@code backup-import}
+     * permissions instead). Off by default.
      */
     public boolean enableDevelopment;
     /** Maximum number of retries per transaction; zero uses the DefraDB default. */
