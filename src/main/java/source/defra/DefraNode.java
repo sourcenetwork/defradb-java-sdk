@@ -52,8 +52,9 @@ public class DefraNode {
     private native DefraResult ListActionsNative(long nodePtr, long identityPtr);
 
     // Backup Methods
-    private native DefraResult BasicExportNative(long nodePtr, String filepath, String collections, String format, boolean pretty);
-    private native DefraResult BasicImportNative(long nodePtr, String filepath);
+    private native DefraResult BasicExportNative(long nodePtr, String filepath, long identity, String collections, String format,
+            boolean includeKeys, String parents, String recipients, String passphraseFile, String identityFile);
+    private native DefraResult BasicImportNative(long nodePtr, String filepath, long identity, String identityFile, String passphraseFile);
 
     // Block Verification
     private native DefraResult VerifyBlockSignatureNative(long nodePtr, String keyType, String publicKey, String cid, long identityPtr);
@@ -652,32 +653,73 @@ public class DefraNode {
 
     // Backup Methods
     /**
-     * Exports the current data, or a subset of it, to a file.
+     * Exports a CAR block backup of the node's data, or of some collections,
+     * to a file.
+     *
+     * <p>The file is written to {@code <filepath>.temp} as the export
+     * produces it, and renamed to {@code filepath} once whole; a failed
+     * export leaves no file. See {@link DefraBackupExportOptions} for
+     * incremental backups, encryption, and the permission an export needs.</p>
      *
      * @param filepath path to the file to export to
-     * @param collections names of the collections to export; all collections are exported if empty
-     * @param format export format, or an empty string for the default (JSON)
-     * @param pretty whether to pretty-print the output
-     * @throws DefraException if DefraDB rejects the operation
+     * @param options the export's options, or {@code null} for a plaintext, full backup of every collection
+     * @throws DefraException if DefraDB rejects the operation, for example a plaintext export that reaches an encrypted document without {@link DefraBackupExportOptions#includeKeys}
      */
-    public void basicExport(String filepath, String[] collections, String format, boolean pretty) throws DefraException {
-        DefraResult result = BasicExportNative(this.nodePtr, filepath, String.join(",", collections), format, pretty);
+    public void basicExport(String filepath, DefraBackupExportOptions options) throws DefraException {
+        DefraBackupExportOptions o = options == null ? new DefraBackupExportOptions() : options;
+        DefraResult result = BasicExportNative(this.nodePtr, filepath, pointer(o.identity), joined(o.collections), "",
+                o.includeKeys, joined(o.parents), joined(o.recipients), o.passphraseFile, o.identityFile);
         if (result.status != 0) {
             throw new DefraException(result.error);
         }
     }
 
     /**
-     * Imports a JSON dataset from a file.
+     * Exports a plaintext CAR block backup of the current data, or of some
+     * collections, to a file.
+     *
+     * @param filepath path to the file to export to
+     * @param collections names of the collections to export; all collections are exported if empty
+     * @param format export format: empty or {@code "car"}, the only one; {@code "json"} is refused
+     * @param pretty has no effect: a block backup has no layout to choose
+     * @throws DefraException if DefraDB rejects the operation
+     * @deprecated exports are CAR block backups, which have no format or layout to choose;
+     *     use {@link #basicExport(String, DefraBackupExportOptions)}
+     */
+    @Deprecated
+    public void basicExport(String filepath, String[] collections, String format, boolean pretty) throws DefraException {
+        DefraResult result = BasicExportNative(this.nodePtr, filepath, 0, joined(collections), format,
+                false, "", "", null, null);
+        if (result.status != 0) {
+            throw new DefraException(result.error);
+        }
+    }
+
+    /**
+     * Imports a CAR block backup from a file, decrypting it if it is
+     * encrypted. See {@link DefraBackupImportOptions} for the keys an
+     * encrypted file needs and the permission an import needs.
+     *
+     * @param filepath path to the file to import, which must be accessible to the node
+     * @param options the import's options, or {@code null} for a plaintext file and no identity
+     * @throws DefraException if DefraDB rejects the operation
+     */
+    public void basicImport(String filepath, DefraBackupImportOptions options) throws DefraException {
+        DefraBackupImportOptions o = options == null ? new DefraBackupImportOptions() : options;
+        DefraResult result = BasicImportNative(this.nodePtr, filepath, pointer(o.identity), o.identityFile, o.passphraseFile);
+        if (result.status != 0) {
+            throw new DefraException(result.error);
+        }
+    }
+
+    /**
+     * Imports a plaintext CAR block backup from a file.
      *
      * @param filepath path to the file to import, which must be accessible to the node
      * @throws DefraException if DefraDB rejects the operation
      */
     public void basicImport(String filepath) throws DefraException {
-        DefraResult result = BasicImportNative(this.nodePtr, filepath);
-        if (result.status != 0) {
-            throw new DefraException(result.error);
-        }
+        basicImport(filepath, null);
     }
 
     // Block Verification
@@ -2271,13 +2313,13 @@ public class DefraNode {
     }
 
     /**
-     * Exports all collections to a file in JSON format.
+     * Exports a plaintext CAR block backup of every collection to a file.
      *
      * @param filepath path to the file to export to
      * @throws DefraException if DefraDB rejects the operation
      */
     public void basicExport(String filepath) throws DefraException {
-        basicExport(filepath, new String[0], "", false);
+        basicExport(filepath, (DefraBackupExportOptions) null);
     }
 
     // Function creates a new transaction
@@ -2366,6 +2408,11 @@ public class DefraNode {
 
     private static long pointer(DefraIdentity identity) {
         return identity == null ? 0 : identity.getPointer();
+    }
+
+    // The comma-separated list the C API takes; empty for null or none.
+    private static String joined(String[] values) {
+        return values == null ? "" : String.join(",", values);
     }
 
     private static String value(DefraResult result) throws DefraException {

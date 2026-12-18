@@ -39,8 +39,9 @@ public class DefraTransaction {
     private native DefraResult ACPGetNACStatusNative(long txnPtr, long identityPtr);
 
     // Backup Methods
-    private native DefraResult BasicExportNative(long txnPtr, String filepath, String collections, String format, boolean pretty);
-    private native DefraResult BasicImportNative(long txnPtr, String filepath);
+    private native DefraResult BasicExportNative(long txnPtr, String filepath, long identity, String collections, String format,
+            boolean includeKeys, String parents, String recipients, String passphraseFile, String identityFile);
+    private native DefraResult BasicImportNative(long txnPtr, String filepath, long identity, String identityFile, String passphraseFile);
 
     // Block Verification
     private native DefraResult VerifyBlockSignatureNative(long txnPtr, String keyType, String publicKey, String cid, long identityPtr);
@@ -406,29 +407,35 @@ public class DefraTransaction {
 
     // Backup Methods
     /**
-     * Exports the current data, or a subset of it, to a file within this transaction.
+     * Exports a CAR block backup within this transaction. DefraDB refuses
+     * backups in a transaction; export through {@link DefraNode} instead.
      *
      * @param filepath path to the file to export to
      * @param collections names of the collections to export; all collections are exported if empty
-     * @param format export format, or an empty string for the default (JSON)
-     * @param pretty whether to pretty-print the output
-     * @throws DefraException if DefraDB rejects the operation
+     * @param format export format: empty or {@code "car"}, the only one
+     * @param pretty has no effect: a block backup has no layout to choose
+     * @throws DefraException always: DefraDB refuses backups in a transaction
+     * @deprecated DefraDB refuses backups in a transaction; use
+     *     {@link DefraNode#basicExport(String, DefraBackupExportOptions)}
      */
+    @Deprecated
     public void basicExport(String filepath, String[] collections, String format, boolean pretty) throws DefraException {
-        DefraResult result = BasicExportNative(this.txnPtr, filepath, String.join(",", collections), format, pretty);
+        DefraResult result = BasicExportNative(this.txnPtr, filepath, 0, collections == null ? "" : String.join(",", collections), format,
+                false, "", "", null, null);
         if (result.status != 0) {
             throw new DefraException(result.error);
         }
     }
 
     /**
-     * Imports a JSON dataset from a file within this transaction.
+     * Imports a CAR block backup within this transaction. DefraDB refuses
+     * backups in a transaction; import through {@link DefraNode} instead.
      *
      * @param filepath path to the file to import, which must be accessible to the node
-     * @throws DefraException if DefraDB rejects the operation
+     * @throws DefraException always: DefraDB refuses backups in a transaction
      */
     public void basicImport(String filepath) throws DefraException {
-        DefraResult result = BasicImportNative(this.txnPtr, filepath);
+        DefraResult result = BasicImportNative(this.txnPtr, filepath, 0, null, null);
         if (result.status != 0) {
             throw new DefraException(result.error);
         }
@@ -1300,13 +1307,18 @@ public class DefraTransaction {
 	}
 
     /**
-     * Exports all collections to a file in JSON format within this transaction.
+     * Exports a CAR block backup of every collection within this
+     * transaction. DefraDB refuses backups in a transaction; export through
+     * {@link DefraNode} instead.
      *
      * @param filepath path to the file to export to
-     * @throws DefraException if DefraDB rejects the operation
+     * @throws DefraException always: DefraDB refuses backups in a transaction
      */
     public void basicExport(String filepath) throws DefraException {
-        basicExport(filepath, new String[0], "", false);
+        DefraResult result = BasicExportNative(this.txnPtr, filepath, 0, "", "", false, "", "", null, null);
+        if (result.status != 0) {
+            throw new DefraException(result.error);
+        }
     }
 
     // Function is a getter for the transaction pointer
