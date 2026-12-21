@@ -175,4 +175,4 @@ Another radio can carry links too: implement `DefraLinkHost` and set it as `Defr
 
 Ask questions and share feedback in [Discord](https://source.network/discord) or [GitHub Discussions](https://github.com/sourcenetwork/defradb/discussions). Please report SDK-specific bugs in this repository's [issue tracker](https://github.com/sourcenetwork/defradb-java-sdk/issues).
 
-DefraDB and this SDK are part of the [Source](https://source.network) ecosystem.
+DefraDB and this SDK are both part of the [Source](https://source.network) ecosystem.
